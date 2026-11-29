@@ -36,7 +36,9 @@ The power relay (**Shelly 1PM Gen3**, since replaced by an **Ogemray 25A** modul
 arduino-hot-water-tank/
 ├── README.md                                   English README (repository home page)
 ├── doc/
-│   └── capt_1.png                              Screenshot of the web interface
+│   ├── capt_1.png                              Screenshot of the web interface (README banner)
+│   ├── box/                                    Photos of the enclosure assembly
+│   └── web/                                    Screenshots of the web interface
 ├── stl/                                        3D-printable enclosure parts
 │   ├── 1_esp/
 │   │   ├── 1_esp.STL                           Single-ESP enclosure (body)
@@ -47,11 +49,12 @@ arduino-hot-water-tank/
 │
 ├── ballon_eau_chaude_fr/                       French version (main)
 │   ├── README.md                               French README
+│   ├── index/
+│   │   └── index.html                          Web interface source (readable version)
 │   ├── esp32-ballon-ecojoko/                   Main firmware (ESP32)
 │   │   ├── esp32-ballon-ecojoko.ino            Arduino program
 │   │   ├── data/                               Files served by the ESP (LittleFS)
-│   │   │   ├── index.html                      Web interface
-│   │   │   └── index.html.gz                   Compressed (gzip) version served in production
+│   │   │   └── index.html.gz                   Compressed (gzip) web interface served in production
 │   │   └── tests/
 │   │       └── index.test.mjs                  Tests for the interface's JS functions
 │   ├── C3/
@@ -63,10 +66,11 @@ arduino-hot-water-tank/
 │   └── montage_boitier_esp.docx/.pdf                    Physical enclosure assembly (single or dual ESP)
 │
 └── hot_water_tank_EN/                          English version
+    ├── index/
+    │   └── index.html                          Web interface source (readable version)
     ├── EN_esp32_ballon_ecojoko/
     │   ├── EN_esp32_ballon_ecojoko.ino
     │   └── data/
-    │       ├── index.html
     │       └── index.html.gz
     ├── C3/
     │   └── watchdog_c3/
@@ -100,7 +104,7 @@ No dependency on Home Assistant or any cloud for basic operation: the ESP32 talk
 - **Firmware**: Arduino C++ (`.ino`), **LittleFS** storage for the web interface and history
 - **Web interface**: single page (`index.html`), served gzipped, with Home / History / Forecast / Settings / System tabs
 - **Operating modes**: `auto` (quota, history), `manual`, `monitor`, **`full`** (recommended default: heats as soon as it is profitable during peak hours, and systematically during off-peak hours)
-- **Forecast**: estimate of demand and solar production from learned history (no temperature sensor for now)
+- **Forecast**: estimate of demand and solar production from learned history (no temperature sensor for now). Four states: disabled, observation, active, and **auto**, which switches by itself between observation and active according to a profitability verdict (“Switch to active?”)
 - **C3 watchdog**: GPIO link (heartbeat / alarm) + serial link to silence the alarm remotely
 
 ---
@@ -114,7 +118,7 @@ No dependency on Home Assistant or any cloud for basic operation: the ESP32 talk
 2. Flash `watchdog_c3.ino` on the ESP32-C3.
 3. Connect to the Wi-Fi access point broadcast by the ESP32 and enter your home Wi-Fi credentials.
 4. In the web interface: enter the Ecojoko credentials, the relay IP, the tariffs and the off-peak/peak schedules.
-5. Keep `full` mode (recommended default); the forecast can stay in observation mode until it is judged reliable.
+5. Keep `full` mode (recommended default); the forecast can stay in observation mode until it is judged reliable, or be set to `auto` mode, which turns it on by itself once it becomes profitable.
 
 For full details, see the **Getting Started Guide** (`Getting_Started_Guide_Hot_Water_Tank.docx` / `.pdf`).
 
@@ -138,6 +142,7 @@ For full details, see the **Getting Started Guide** (`Getting_Started_Guide_Hot_
 - Network resilience (Ecojoko/Shelly recovery after outage), automatic reboot if Ecojoko keeps failing
 - Detailed history + monthly/yearly summary, export/import (CSV/JSON)
 - "Forecast vs actual" tracking for solar and demand (shadow mode)
+- "Switch to active?" verdict (forecast profitability) and Auto mode that switches by itself between observation and active, with a log of the switches
 - Fully reworked web interface (dark theme, mobile/PC responsive)
 - C3 watchdog operational (alarm, programmable quiet period, remote silencing)
 

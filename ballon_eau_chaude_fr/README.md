@@ -34,39 +34,43 @@ Le relais de puissance (**Shelly 1PM Gen3**, remplacé depuis par un module **Og
 
 ```
 arduino-hot-water-tank/
-├── README.md                                   README anglais (page d'accueil du dépôt)
+├── README.md                                   English README (repository home page)
 ├── doc/
-│   └── capt_1.png                              Capture d'écran de l'interface web
-├── stl/                                        Pièces 3D du boîtier (impression)
+│   ├── capt_1.png                              Screenshot of the web interface (README banner)
+│   ├── box/                                    Photos of the enclosure assembly
+│   └── web/                                    Screenshots of the web interface
+├── stl/                                        3D-printable enclosure parts
 │   ├── 1_esp/
-│   │   ├── 1_esp.STL                           Boîtier mono-ESP (corps)
-│   │   └── 1_esp_top.STL                       Boîtier mono-ESP (dessus)
+│   │   ├── 1_esp.STL                           Single-ESP enclosure (body)
+│   │   └── 1_esp_top.STL                       Single-ESP enclosure (top)
 │   └── 2_esp/
-│       ├── 2_esp.STL                           Boîtier double ESP (corps)
-│       └── 2_esp_top.STL                       Boîtier double ESP (dessus)
+│       ├── 2_esp.STL                           Dual-ESP enclosure (body)
+│       └── 2_esp_top.STL                       Dual-ESP enclosure (top)
 │
-├── ballon_eau_chaude_fr/                       Version française (principale)
-│   ├── README.md                               README français
-│   ├── esp32-ballon-ecojoko/                   Firmware principal (ESP32)
-│   │   ├── esp32-ballon-ecojoko.ino            Programme Arduino
-│   │   ├── data/                               Fichiers servis par l'ESP (LittleFS)
-│   │   │   ├── index.html                      Interface web
-│   │   │   └── index.html.gz                   Version compressée (gzip) servie en prod
+├── ballon_eau_chaude_fr/                       French version (main)
+│   ├── README.md                               French README
+│   ├── index/
+│   │   └── index.html                          Web interface source (readable version)
+│   ├── esp32-ballon-ecojoko/                   Main firmware (ESP32)
+│   │   ├── esp32-ballon-ecojoko.ino            Arduino program
+│   │   ├── data/                               Files served by the ESP (LittleFS)
+│   │   │   └── index.html.gz                   Compressed (gzip) web interface served in production
 │   │   └── tests/
-│   │       └── index.test.mjs                  Tests des fonctions JS de l'interface
+│   │       └── index.test.mjs                  Tests for the interface's JS functions
 │   ├── C3/
 │   │   └── watchdog_c3/
-│   │       └── watchdog_c3.ino                 Firmware du chien de garde (ESP32-C3)
-│   ├── Guide_de_demarrage_Ballon_eau_chaude.docx/.pdf   Installation et mise en route
-│   ├── Manuel_utilisation_Ballon.docx/.pdf              Utilisation au quotidien (interface, réglages, glossaire)
-│   ├── Reference_technique_Ballon.docx/.pdf             Fonctionnement interne (Wi-Fi, Ecojoko/Shelly, diagnostic, dépannage)
-│   └── montage_boitier_esp.docx/.pdf                    Montage physique du boîtier (mono ou double ESP)
+│   │       └── watchdog_c3.ino                 Watchdog firmware (ESP32-C3)
+│   ├── Guide_de_demarrage_Ballon_eau_chaude.docx/.pdf   Installation and setup
+│   ├── Manuel_utilisation_Ballon.docx/.pdf              Daily use (interface, settings, glossary)
+│   ├── Reference_technique_Ballon.docx/.pdf             Internals (Wi-Fi, Ecojoko/Shelly, diagnostics, troubleshooting)
+│   └── montage_boitier_esp.docx/.pdf                    Physical enclosure assembly (single or dual ESP)
 │
 └── hot_water_tank_EN/                          English version
+    ├── index/
+    │   └── index.html                          Web interface source (readable version)
     ├── EN_esp32_ballon_ecojoko/
     │   ├── EN_esp32_ballon_ecojoko.ino
     │   └── data/
-    │       ├── index.html
     │       └── index.html.gz
     ├── C3/
     │   └── watchdog_c3/
@@ -100,7 +104,7 @@ Aucune dépendance à Home Assistant ou à un cloud pour le fonctionnement de ba
 - **Firmware** : Arduino C++ (`.ino`), stockage **LittleFS** pour l'interface web et l'historique
 - **Interface web** : page unique (`index.html`), servie en gzip, avec onglets Accueil / Historique / Prévision / Réglages / Système
 - **Modes de fonctionnement** : `auto` (quota, historique), `manual`, `monitor`, **`full`** (mode recommandé par défaut : chauffe dès que c'est rentable en HP, et systématiquement pendant les heures creuses)
-- **Prévision** : estimation du besoin et de la production solaire à partir de l'historique appris (sans sonde de température pour l'instant)
+- **Prévision** : estimation du besoin et de la production solaire à partir de l'historique appris (sans sonde de température pour l'instant). Quatre états : désactivée, observation, active, et **auto**, qui bascule seule entre observation et active selon un verdict de rentabilité (« Passer en actif ? »)
 - **Chien de garde C3** : liaison GPIO (battement de cœur / alarme) + liaison série pour la mise en silence à distance de l'alarme
 
 ---
@@ -114,7 +118,7 @@ Aucune dépendance à Home Assistant ou à un cloud pour le fonctionnement de ba
 2. Flasher `watchdog_c3.ino` sur l'ESP32-C3.
 3. Se connecter au point d'accès Wi-Fi émis par l'ESP32 et y renseigner les identifiants du Wi-Fi de la maison.
 4. Dans l'interface web : renseigner les identifiants Ecojoko, l'IP du relais, les tarifs et les horaires HC/HP.
-5. Laisser le mode `full` (mode par défaut conseillé) ; la prévision peut rester en observation tant qu'elle n'est pas jugée concluante.
+5. Laisser le mode `full` (mode par défaut conseillé) ; la prévision peut rester en observation tant qu'elle n'est pas jugée concluante, ou être mise en mode `auto`, qui l'active seule quand elle devient rentable.
 
 Pour le détail complet, voir le **Guide de démarrage** (`Guide_de_demarrage_Ballon_eau_chaude.docx` / `.pdf`).
 
@@ -138,6 +142,7 @@ Pour le détail complet, voir le **Guide de démarrage** (`Guide_de_demarrage_Ba
 - Résilience réseau (reprise Ecojoko/Shelly après coupure), redémarrage auto si Ecojoko reste en échec
 - Historique détaillé + récap mensuel/annuel, export/import (CSV/JSON)
 - Suivi « prévu vs réel » du solaire et du besoin (mode shadow)
+- Verdict « Passer en actif ? » (rentabilité de la prévision) et mode Auto qui bascule seul entre observation et actif, avec journal des bascules
 - Interface web entièrement remaniée (thème sombre, responsive mobile/PC)
 - Chien de garde C3 opérationnel (alarme, plage de silence programmable, mise en silence à distance)
 

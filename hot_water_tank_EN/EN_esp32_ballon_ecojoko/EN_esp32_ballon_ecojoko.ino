@@ -19,7 +19,7 @@
 
 // Program version: increment by hand on every change (format YYYY.MM.DD-n, comparable as text).
 // FW_BUILD changes by itself on every compilation: if the time shown in System has not moved, the flash did not go through.
-static const char FW_VERSION[] = "2026.11.18-1";
+static const char FW_VERSION[] = "2026.11.23-1";
 static const char FW_BUILD[]   = __DATE__ " " __TIME__;
 constexpr uint32_t CONTROL_PERIOD_MS = 5000; // Control loop frequency (5 s)
 constexpr uint32_t MIN_OFF_TO_ON_MS = 60000; // Minimum 1 min between an OFF and the next ON
@@ -134,6 +134,13 @@ struct AntRec {
   uint8_t  wday   = 0;     // weekday of the cycle (0 = Sunday)
   float    predWh    = -1.0f; // FORECAST 24 h need at the start of the cycle (Wh; < 0 = unknown): used to judge the forecast
   float    predSolWh = -1.0f; // FORECAST usable solar surplus over 24 h at the start of the cycle (Wh; < 0 = unknown), to compare with pot
+};
+
+// Criteria of the auto mode (section 6a-bis): declared HERE because used in the signature of antAutoCrit() (Arduino prototypes).
+struct AutoCrit {
+  uint8_t n = 0, solN = 0;
+  int8_t  gain = -1, sol = -1, need = -1, data = -1;   // 1 = good, 0 = bad, -1 = not enough data / not applicable
+  float   gainWh = 0.0f, solQ = 0.0f, mm = 0.0f, mb = 0.0f, bias = 0.0f;
 };
 
 // An hourly slot to compare FORECAST and ACTUAL solar (ring indexed by epoch hour % ANT_HR_N).
@@ -271,7 +278,7 @@ struct Config {
   uint16_t muteStart        = 23 * 60, muteEnd = 7 * 60; // start/end of the window (minutes after midnight)
   uint16_t snoozeMin        = 480;   // duration of the remote silence (red banner button), in minutes
   // Forecast (full mode): see section 6a
-  String   antMode          = "shadow"; // off = classic full | shadow = computes without acting | on = drives the HC
+  String   antMode          = "shadow"; // off = classic full | shadow = computes without acting | on = drives the HC | auto = switches shadow <-> on by itself (section 6a-bis)
   bool     antShade         = false;    // apply the learned shading factor to the decision (false = learned and displayed only)
   uint16_t tankLiters       = 200;      // tank volume (used to estimate the capacity if tankKWh = 0)
   float    tankKWh          = 0.0f;     // useful capacity in kWh (energy "cold -> full"); 0 = estimated: litres x 52.3 Wh
@@ -505,6 +512,7 @@ struct AntState {
   float    errAct = 0.0f, errPred = 0.0f;  // model / reality gap (sums with decaying weights)
   // Totals of the current cycle
   float    cycMeasWh = 0.0f, cycRadWh = 0.0f, cycPotWh = 0.0f, cycSkipWh = 0.0f;
+  float    cycForceWh = 0.0f;              // energy of the catch-up bought in peak hours (outside profitable sun) over the current cycle
   float    cycPredWh = -1.0f, cycPredSolWh = -1.0f; // forecast frozen at the start of the current cycle (< 0 = not taken yet)
   uint32_t cycMeasSec = 0, cycTSec = 0;
   int32_t  cycTSum10 = 0;
@@ -520,6 +528,45 @@ struct AntState {
   char     reason[28] = "startup";
 };
 static AntState ant;
+
+/* ============================================================
+   6a-bis. "AUTO" MODE: switches by itself between observation (shadow) and active (on)
+   ============================================================
+   Evaluated ONCE a day, when the cycle is closed (antCycleClose), on the last 14 cycles of /ant.json (no extra measurement).
+   Observation -> active: all criteria are green AUTO_UP_DAYS days in a row (gain, solar, need, enough data).
+   Active -> observation: actual solar or need model degraded, or repeated catch-ups in peak hours, AUTO_DOWN_DAYS days in a row
+   (immediate return if 3 of the last 4 cycles needed a catch-up); after a return caused by catch-ups, a pause of AUTO_COOLDOWN_D days.
+   Auto replaces nothing: off / shadow / on stay available and force their mode. Any missing data => the classic full behaviour
+   (the plan already does this). Storage: /ant_auto.json (~300 bytes), written only when the state changes; the "why" of a switch
+   is a numeric code + 2 small integers (last 8 switches), never text. */
+constexpr uint8_t  AUTO_UP_DAYS    = 5;
+constexpr uint8_t  AUTO_DOWN_DAYS  = 3;
+constexpr uint8_t  AUTO_COOLDOWN_D = 7;
+constexpr uint8_t  AUTO_WIN        = 14;      // reliability window (cycles)
+constexpr uint8_t  AUTO_GAIN_WIN   = 7;       // the gain is judged on the last 7 comparable days (more reactive)
+constexpr float    AUTO_GAIN_WH    = 1000.0f; // minimum average gain: avoidable HC per day
+constexpr float    AUTO_SOL_MIN    = 0.8f;    // minimum actual / forecast on sunny days
+constexpr float    AUTO_SOL_FC_WH  = 2000.0f; // a day is "sunny" if at least 2 kWh of surplus were forecast
+constexpr uint8_t  AUTO_SOL_N      = 3;
+constexpr float    AUTO_BIAS_WH    = -500.0f; // minimum bias of the need model (negative = underestimates)
+constexpr uint8_t  AUTO_NEED_N     = 5;
+constexpr uint8_t  AUTO_MIN_DAYS   = 7;
+constexpr float    AUTO_FORCE_WH   = 2000.0f; // a "catch-up cycle" = at least 2 kWh bought in peak hours to catch up
+constexpr uint8_t  AUTO_LOG_N      = 8;
+
+struct AutoLogEnt { uint32_t t = 0; uint8_t on = 0, code = 0; int16_t a = 0, b = 0; };
+struct AutoState {
+  bool     on = false;                 // does the plan really drive the HC? (only used when cfg.antMode == "auto")
+  uint8_t  up = 0, dn = 0, cd = 0, nLog = 0;
+  uint16_t fw[4] = {0, 0, 0, 0};       // catch-up of the last 4 cycles, in tens of Wh
+  AutoLogEnt log[AUTO_LOG_N];
+};
+static AutoState autoSt;
+
+// EFFECTIVE mode: this one (not cfg.antMode) decides whether the plan acts or only observes.
+static bool antEffOn()     { return cfg.antMode == "on"     || (cfg.antMode == "auto" && autoSt.on); }
+static bool antEffShadow() { return cfg.antMode == "shadow" || (cfg.antMode == "auto" && !autoSt.on); }
+static const char *antEffName() { return antEffOn() ? "on" : (antEffShadow() ? "shadow" : "off"); }
 
 /* --------------- Time utilities ---------------- */
 static bool localNow(tm &local) {
@@ -718,7 +765,7 @@ constexpr char PASS_MASK[] = "********"; // value returned in place of passwords
 // Notably avoids smoothingMin = 0 (division by zero -> NaN smoothing -> no more solar decisions) and heaterW = 0.
 static void sanitizeConfig() {
   if (cfg.mode != "auto" && cfg.mode != "manual" && cfg.mode != "monitor" && cfg.mode != "full") cfg.mode = "full";
-  if (cfg.antMode != "off" && cfg.antMode != "shadow" && cfg.antMode != "on") cfg.antMode = "shadow";
+  if (cfg.antMode != "off" && cfg.antMode != "shadow" && cfg.antMode != "on" && cfg.antMode != "auto") cfg.antMode = "shadow";
   if (cfg.smoothingMin < 1) cfg.smoothingMin = 1;
   if (cfg.smoothingMin > 30) cfg.smoothingMin = 30;
   if (!(cfg.heaterW >= 100.0f && cfg.heaterW <= 10000.0f)) cfg.heaterW = 2000.0f;
@@ -1988,7 +2035,7 @@ static void relayIvClose() {
   heatDirty = true;
 }
 
-static void relayLogTick(uint32_t dt) {
+static void relayLogTick(uint32_t dt, bool ordered = true) {
   time_t ne = time(nullptr);
   if (ne < 946684800) return;
   if (!rt.shellyConnected) {
@@ -1996,7 +2043,13 @@ static void relayLogTick(uint32_t dt) {
     return;
   }
   if (rt.shellyOn) {
-    if (!relayCurOpen) { relayCur = RelayIv(); relayCur.t0 = (uint32_t)ne - dt; relayCurOpen = true; }
+    if (!relayCurOpen) {
+      // Relay still ON although the OFF order was already sent (Shelly confirmation pending, typically right after the
+      // cycle change at the end of off-peak hours): this is a leftover of the previous state, not a new switch-on.
+      // An interval that is already open keeps extending normally.
+      if (!ordered) return;
+      relayCur = RelayIv(); relayCur.t0 = (uint32_t)ne - dt; relayCurOpen = true;
+    }
     relayCurUnknown = 0;
     relayCur.sec = (uint32_t)ne - relayCur.t0;
   } else {
@@ -2071,12 +2124,17 @@ static void heatLoad() {
 }
 
 // Called on every tick of full mode, AFTER accumulateEnergyCost() (whose tick energy it reuses).
-static void heatLogTick(uint32_t dt, bool heating, uint8_t reason) {
+static void heatLogTick(uint32_t dt, bool heating, uint8_t reason, bool ordered = true) {
   time_t ne = time(nullptr);
   if (ne < 946684800) return;
   if (heating) {
     if (heatCurOpen && heatCur.reason != reason) heatSegClose();
     if (!heatCurOpen) {
+      // Residual heating while the OFF order waits for its confirmation: it belongs to the cycle that just ended, not to a new segment.
+      if (!ordered) {
+        if (heatDirty && (uint32_t)(millis() - heatLastSaveMs) >= HEAT_SAVE_MIN_MS) heatSave();
+        return;
+      }
       heatCur = HeatSeg();
       heatCur.t0 = (uint32_t)ne - dt; heatCur.reason = reason;
       heatCurWh = 0.0f; heatCurPaid = 0.0f; heatCurIdle = 0; heatCurOpen = true;
@@ -2536,6 +2594,130 @@ static void antLoad() {
   antRefresh();
 }
 
+/* ---------- Auto mode: criteria, daily evaluation, persistent state ---------- */
+// Same criteria as the "Switch to active?" verdict of index.html (Forecast tab), over the last AUTO_WIN cycles.
+static void antAutoCrit(AutoCrit &c) {
+  c = AutoCrit();
+  struct Row { float m, b, sk, ps, pr; };
+  Row rows[AUTO_WIN];
+  uint8_t n = 0;
+  uint8_t n0 = antNRec > AUTO_WIN ? (uint8_t)(antNRec - AUTO_WIN) : 0;
+  for (uint8_t i = n0; i < antNRec; ++i) {
+    float need = antRecNeed(antRecs[i]);
+    if (!(need > 0.0f) || !(antRecs[i].predWh >= 0.0f)) continue;
+    float s = 0.0f; uint8_t k = 0;               // baseline: average of the 5 previous usable needs (3 minimum)
+    for (int j = (int)i - 1; j >= 0 && k < 5; --j) {
+      float nj = antRecNeed(antRecs[j]);
+      if (nj > 0.0f) { s += nj; ++k; }
+    }
+    if (k < 3 || n >= AUTO_WIN) continue;
+    rows[n++] = { antRecs[i].predWh - need, s / (float)k - need, antRecs[i].skipWh, antRecs[i].predSolWh, antRecs[i].pot };
+  }
+  c.n = n;
+  if (!n) return;
+  uint8_t g0 = n > AUTO_GAIN_WIN ? (uint8_t)(n - AUTO_GAIN_WIN) : 0;
+  float gs = 0.0f;
+  for (uint8_t i = g0; i < n; ++i) gs += rows[i].sk;
+  c.gainWh = gs / (float)(n - g0);
+  c.gain = c.gainWh >= AUTO_GAIN_WH ? 1 : 0;
+  float sp = 0.0f, sr = 0.0f; uint8_t ns = 0;
+  for (uint8_t i = 0; i < n; ++i) if (rows[i].ps >= AUTO_SOL_FC_WH) { sp += rows[i].ps; sr += rows[i].pr; ++ns; }
+  c.solN = ns;
+  if (ant.kValid && ns >= AUTO_SOL_N && sp > 0.0f) { c.solQ = sr / sp; c.sol = c.solQ >= AUTO_SOL_MIN ? 1 : 0; }
+  if (n >= AUTO_NEED_N) {
+    float am = 0.0f, ab = 0.0f, bi = 0.0f;
+    for (uint8_t i = 0; i < n; ++i) { am += fabsf(rows[i].m); ab += fabsf(rows[i].b); bi += rows[i].m; }
+    c.mm = am / n; c.mb = ab / n; c.bias = bi / n;
+    c.need = (c.mm < c.mb && c.bias >= AUTO_BIAS_WH) ? 1 : 0;
+  }
+  c.data = n >= AUTO_MIN_DAYS ? 1 : -1;
+}
+
+static void autoSave() {
+  JsonDocument d;
+  d["on"] = autoSt.on ? 1 : 0; d["up"] = autoSt.up; d["dn"] = autoSt.dn; d["cd"] = autoSt.cd;
+  JsonArray f = d["fw"].to<JsonArray>();
+  for (uint8_t i = 0; i < 4; ++i) f.add(autoSt.fw[i]);
+  JsonArray l = d["lg"].to<JsonArray>();
+  for (uint8_t i = 0; i < autoSt.nLog; ++i) {
+    const AutoLogEnt &e = autoSt.log[i];
+    JsonArray r = l.add<JsonArray>();
+    r.add(e.t); r.add(e.on); r.add(e.code); r.add(e.a); r.add(e.b);
+  }
+  if (!writeJsonAtomic("/ant_auto.json", d)) reportError("Failed to write /ant_auto.json", ERROR_STORAGE);
+}
+
+static void autoLoad() {
+  File in = LittleFS.open("/ant_auto.json", "r");
+  if (!in) return;
+  JsonDocument d;
+  DeserializationError err = deserializeJson(d, in);
+  in.close();
+  if (err) return;
+  autoSt = AutoState();
+  autoSt.on = (int)(d["on"] | 0) == 1;
+  autoSt.up = (uint8_t)min(255, (int)(d["up"] | 0));
+  autoSt.dn = (uint8_t)min(255, (int)(d["dn"] | 0));
+  autoSt.cd = (uint8_t)min(255, (int)(d["cd"] | 0));
+  if (d["fw"].is<JsonArray>()) { uint8_t i = 0; for (JsonVariant v : d["fw"].as<JsonArray>()) { if (i >= 4) break; autoSt.fw[i++] = (uint16_t)min(65535, (int)(v | 0)); } }
+  if (d["lg"].is<JsonArray>()) {
+    for (JsonArray r : d["lg"].as<JsonArray>()) {
+      if (autoSt.nLog >= AUTO_LOG_N) break;
+      AutoLogEnt &e = autoSt.log[autoSt.nLog++];
+      e.t = (uint32_t)(r[0] | 0UL); e.on = (uint8_t)((int)(r[1] | 0) ? 1 : 0); e.code = (uint8_t)(r[2] | 0); e.a = (int16_t)(r[3] | 0); e.b = (int16_t)(r[4] | 0);
+    }
+  }
+}
+
+static void autoLog(uint32_t t, uint8_t on, uint8_t code, int16_t a, int16_t b) {
+  if (autoSt.nLog >= AUTO_LOG_N) {
+    memmove(&autoSt.log[0], &autoSt.log[1], (size_t)(AUTO_LOG_N - 1) * sizeof(AutoLogEnt));
+    autoSt.nLog = AUTO_LOG_N - 1;
+  }
+  AutoLogEnt &e = autoSt.log[autoSt.nLog++];
+  e.t = t; e.on = on; e.code = code; e.a = a; e.b = b;
+  Serial.printf("[Auto] switch -> %s (code %u, a=%d, b=%d)\n", on ? "ACTIVE" : "OBSERVATION", (unsigned)code, (int)a, (int)b);
+}
+
+// Called when a cycle is closed, AFTER its record has been added. Log codes: 1 = switch to active (a = gain in 0.1 kWh/d,
+// b = comparable days); 2 = return, solar (a = actual/forecast in %, b = sunny days); 3 = return, need (a = bias in 0.1 kWh,
+// b = error in 0.1 kWh); 4 = return, catch-ups (a = catch-up cycles out of 4, b = last catch-up in 0.1 kWh).
+static void antAutoEval() {
+  if (cfg.antMode != "auto") return;
+  uint32_t ne = (uint32_t)time(nullptr);
+  AutoCrit c;
+  antAutoCrit(c);
+  bool onOld = autoSt.on; uint8_t upOld = autoSt.up, dnOld = autoSt.dn, cdOld = autoSt.cd;
+  uint16_t fwOld[4]; memcpy(fwOld, autoSt.fw, sizeof(fwOld));
+  for (uint8_t i = 0; i < 3; ++i) autoSt.fw[i] = autoSt.fw[i + 1];
+  autoSt.fw[3] = (uint16_t)fminf(65535.0f, ant.cycForceWh / 10.0f + 0.5f);
+  uint8_t fwBad = 0;
+  for (uint8_t i = 0; i < 4; ++i) if ((float)autoSt.fw[i] * 10.0f >= AUTO_FORCE_WH) ++fwBad;
+  bool clockOk = ne >= 946684800UL;
+  if (!autoSt.on) {
+    if (autoSt.cd) --autoSt.cd;
+    bool green = c.n > 0 && c.gain == 1 && c.sol == 1 && c.need == 1 && c.data == 1 && autoSt.cd == 0;
+    autoSt.up = green ? (uint8_t)min(255, (int)autoSt.up + 1) : 0;
+    if (autoSt.up >= AUTO_UP_DAYS) {
+      autoSt.on = true; autoSt.up = 0; autoSt.dn = 0;
+      autoLog(clockOk ? ne : 0, 1, 1, (int16_t)(c.gainWh / 100.0f), c.n);
+    }
+  } else {
+    bool bad = c.sol == 0 || c.need == 0 || fwBad >= 2;
+    autoSt.dn = bad ? (uint8_t)min(255, (int)autoSt.dn + 1) : 0;
+    if (autoSt.dn >= AUTO_DOWN_DAYS || fwBad >= 3) {
+      uint8_t code; int16_t a, b;
+      if (fwBad >= 2)      { code = 4; a = fwBad; b = (int16_t)(ant.cycForceWh / 100.0f); autoSt.cd = AUTO_COOLDOWN_D; }
+      else if (c.sol == 0) { code = 2; a = (int16_t)(c.solQ * 100.0f + 0.5f); b = c.solN; }
+      else                 { code = 3; a = (int16_t)(c.bias / 100.0f); b = (int16_t)(c.mm / 100.0f); }
+      autoSt.on = false; autoSt.up = 0; autoSt.dn = 0;
+      autoLog(clockOk ? ne : 0, 0, code, a, b);
+    }
+  }
+  bool changed = onOld != autoSt.on || upOld != autoSt.up || dnOld != autoSt.dn || cdOld != autoSt.cd || memcmp(fwOld, autoSt.fw, sizeof(fwOld)) != 0;
+  if (changed) autoSave();   // at most one write a day, and only if something changed
+}
+
 // Called at the cycle change, before the day counters are reset.
 static void antCycleClose(uint32_t closingCycle) {
   if (cfg.antMode == "off") return;
@@ -2552,6 +2734,8 @@ static void antCycleClose(uint32_t closingCycle) {
     antNRec = ANT_REC_MAX - 1;
   }
   antRecs[antNRec++] = r;
+  antAutoEval(); // auto mode: evaluates the criteria with this cycle (uses ant.cycForceWh, reset right after)
+  ant.cycForceWh = 0.0f;
   ant.cycMeasWh = 0.0f; ant.cycMeasSec = 0; ant.cycRadWh = 0.0f; ant.cycPotWh = 0.0f;
   ant.cycSkipWh = 0.0f; ant.cycTSum10 = 0; ant.cycTSec = 0;
   ant.cycPredWh = -1.0f; ant.cycPredSolWh = -1.0f;
@@ -2575,7 +2759,7 @@ static bool antCycSave() {
   d["mw"] = ant.cycMeasWh; d["ms"] = ant.cycMeasSec; d["rw"] = ant.cycRadWh; d["pw"] = ant.cycPotWh; d["sk"] = ant.cycSkipWh;
   d["ts"] = ant.cycTSum10; d["tn"] = ant.cycTSec;
   d["pn"] = ant.cycPredWh; d["ps"] = ant.cycPredSolWh;
-  d["ea"] = ant.errAct; d["ep"] = ant.errPred; d["lf"] = ant.lastFullEpoch;
+  d["ea"] = ant.errAct; d["ep"] = ant.errPred; d["lf"] = ant.lastFullEpoch; d["fo"] = ant.cycForceWh;
   if (ant.refValid && !ant.refBad) { d["re"] = ant.refEpoch; d["wh"] = ant.whSince; }
   bool ok = writeJsonAtomic("/ant_cyc.json", d);
   antHrSave(); // the hourly ring follows the same rhythm (manual button / controlled restart)
@@ -2609,6 +2793,7 @@ static void antCycRestore(uint32_t ne) {
   ant.cycPredWh    = (std::isfinite(pn) && pn >= 0.0f && pn <= 1.0e6f) ? pn : -1.0f;
   ant.cycPredSolWh = (std::isfinite(ps) && ps >= 0.0f && ps <= 1.0e6f) ? ps : -1.0f;
   ant.errAct = ea; ant.errPred = ep;
+  { float fo = d["fo"] | 0.0f; ant.cycForceWh = (std::isfinite(fo) && fo >= 0.0f && fo <= 1.0e6f) ? fo : 0.0f; }
   uint32_t lf = (uint32_t)(d["lf"] | 0UL);
   if (lf <= ne) ant.lastFullEpoch = lf;
   uint32_t re = (uint32_t)(d["re"] | 0UL);
@@ -2785,7 +2970,7 @@ static void antTick(uint32_t dt) {
   antPlan(ne);
 
   // Observation mode: HC energy the plan would have avoided (indicator to validate before switching to "on").
-  if (cfg.antMode == "shadow" && ant.valid && !ant.heat && heating && inHC(nowMin()) && !isnan(rt.shellyW)) {
+  if (antEffShadow() && ant.valid && !ant.heat && heating && inHC(nowMin()) && !isnan(rt.shellyW)) {
     ant.cycSkipWh += rt.shellyW * (float)dt / 3600.0f;
   }
 
@@ -2893,11 +3078,16 @@ static void antService(uint32_t now) {
 static void antFillStatus(JsonDocument &d) {
   uint32_t ne = (uint32_t)time(nullptr);
   d["antMode"]       = cfg.antMode;
+  d["antEff"]        = antEffName();   // EFFECTIVE mode: off / shadow / on (in auto mode: the one chosen by the firmware)
+  if (cfg.antMode == "auto") {
+    d["autoOn"] = autoSt.on; d["autoUp"] = autoSt.up; d["autoUpNeed"] = AUTO_UP_DAYS;
+    d["autoDn"] = autoSt.dn; d["autoDnNeed"] = AUTO_DOWN_DAYS; d["autoCd"] = autoSt.cd;
+  }
   d["antShade"]      = cfg.antShade;
   d["antValid"]      = ant.valid;
   d["antHeat"]       = ant.heat;
   d["antForce"]      = ant.force;
-  d["antSkipHC"]     = (cfg.antMode == "on" && ant.valid && inHC(nowMin()) && !ant.heat);
+  d["antSkipHC"]     = (antEffOn() && ant.valid && inHC(nowMin()) && !ant.heat);
   d["antReason"]     = ant.reason;
   d["antDeficitKWh"] = ant.dNowWh / 1000.0f;
   d["antCapKWh"]     = antCapWh() / 1000.0f;
@@ -2935,6 +3125,14 @@ void apiAnt() {
   d["kSumRad"]       = ant.kSumRad;
   d["thresholdW"]    = antThresholdW();
   d["errRatio"]      = antErrRatio();
+  if (cfg.antMode == "auto") {
+    JsonArray lg = d["autoLog"].to<JsonArray>();   // [epoch, 1 = switch to active / 0 = return, code, a, b] (see antAutoEval)
+    for (uint8_t i = 0; i < autoSt.nLog; ++i) {
+      const AutoLogEnt &e = autoSt.log[i];
+      JsonArray r = lg.add<JsonArray>();
+      r.add(e.t); r.add(e.on); r.add(e.code); r.add(e.a); r.add(e.b);
+    }
+  }
   d["tsEpoch"]       = ant.tsEpoch;
   d["tdEpoch"]       = ant.tdEpoch;
   d["nowEpoch"]      = ne;
@@ -3184,16 +3382,16 @@ void tick(uint32_t dt) {
     bool hc = inHC(minute);
     bool dataOK = !isnan(rt.restHouse) && !isnan(rt.shellyW);
     bool tier1 = dataOK && ((cfg.heaterW + rt.restHouse) * cfg.hp < cfg.heaterW * cfg.hc);
-    // Forecast: only if antMode == "on" AND the plan is valid. Otherwise (off, shadow, missing data)
+    // Forecast: only if the EFFECTIVE mode is "on" (antMode "on", or "auto" in its active phase) AND the plan is valid. Otherwise (off, shadow, missing data)
     // the behaviour is exactly that of classic full: complete HC + tier1.
-    bool antActive = (cfg.antMode == "on") && ant.valid;
+    bool antActive = antEffOn() && ant.valid;
     bool antSkipHC = antActive && hc && !ant.heat;   // HC avoided: tomorrow's sun will cover the need
     bool antForce  = antActive && !hc && ant.force;  // catch-up in HP before the deadline
     bool desired = (hc && !antSkipHC) || tier1 || antForce;
     if (tHold) desired = false;   // Shelly thermal protection
     Serial.printf("[Full] time=%s HC=%s Ecojoko(t1=%s)->%s forecast(%s)=%s final=%s | actual=%s\n",
                   nowText().c_str(), hc ? "YES" : "NO", tier1 ? "YES" : "NO",
-                  tier1 ? "ON" : "OFF", cfg.antMode.c_str(),
+                  tier1 ? "ON" : "OFF", antEffName(),
                   antSkipHC ? "HC_AVOIDED" : (antForce ? "CATCHUP" : "NONE"),
                   desired ? "ON" : "OFF", rt.shellyOn ? "ON" : "OFF");
 
@@ -3227,11 +3425,12 @@ void tick(uint32_t dt) {
       if (hc) rt.nightSec += dt;
       else if (tier1 || antForce) rt.tier1Sec += dt;
     }
+    if (heating && antForce && !tier1 && !isnan(rt.shellyW)) ant.cycForceWh += rt.shellyW * (float)dt / 3600.0f; // peak-hour catch-up (used by the auto mode)
     if (rt.shellyConnected && rt.shellyOn) rt.relayOnSec += dt;
-    relayLogTick(dt);
+    relayLogTick(dt, desired);
     accumulateEnergyCost(dt, hc);
     // Heating reason: HC first; otherwise profitable sun; otherwise plan catch-up
-    heatLogTick(dt, heating, hc ? HR_HC : (tier1 ? HR_SOLAR : (antForce ? HR_FORCE : HR_SOLAR)));
+    heatLogTick(dt, heating, hc ? HR_HC : (tier1 ? HR_SOLAR : (antForce ? HR_FORCE : HR_SOLAR)), desired);
     Serial.printf("[Full] time=%s dt=%lus before=%lus after=%lus requested=%s actual=%s heating=%s\n",
                   nowText().c_str(), (unsigned long)dt, (unsigned long)heatedBefore,
                   (unsigned long)rt.heatedSec, desired ? "ON" : "OFF", rt.shellyOn ? "ON" : "OFF",
@@ -3454,7 +3653,7 @@ void apiConfig() {
     {
       if (d.containsKey("antMode")) {
         String m = d["antMode"].as<String>();
-        if (m != "off" && m != "shadow" && m != "on") { server.send(400, "text/plain", "antMode: off, shadow or on"); return; }
+        if (m != "off" && m != "shadow" && m != "on" && m != "auto") { server.send(400, "text/plain", "antMode: off, shadow, on or auto"); return; }
       }
       if (d.containsKey("tankLiters") && (d["tankLiters"].as<int>() < 50 || d["tankLiters"].as<int>() > 1000)) {
         server.send(400, "text/plain", "Tank volume: between 50 and 1000 L"); return;
@@ -3991,7 +4190,8 @@ th:first-child,td:first-child{text-align:left}.bar{display:flex;gap:1px;align-it
 <label>Mode</label><select id="antMode">
 <option value="off">off: classic full mode, nothing is computed</option>
 <option value="shadow">shadow: computes and displays, does not act</option>
-<option value="on">on: the plan drives the off-peak hours</option></select>
+<option value="on">on: the plan drives the off-peak hours</option>
+<option value="auto">auto: switches by itself between shadow and on</option></select>
 <label>Tank volume (litres)</label><input id="tankLiters" type="number" min="50" max="1000">
 <label>Useful capacity (kWh, 0 = estimated from the volume)</label><input id="tankKWh" type="number" min="0" max="60" step="0.1"><small>Energy to heat the tank from cold water to the max temperature: litres × 1.163 × temperature difference in °C ÷ 1000 (datasheet).</small>
 <label>Minimum hot water reserve (% of capacity)</label><input id="reservePct" type="number" min="0" max="90"><small>Level to keep before the sun takes over heating again.</small>
@@ -4022,7 +4222,7 @@ async function load(){
  let a;try{a=await(await fetch('/api/ant')).json()}catch(e){$('st').textContent='ESP unreachable';return}
  const dec=a.antMode==='off'?'—':!a.antValid?'<span class="w">computation impossible</span>':a.antForce?'<span class="w">catch-up in progress</span>':a.antHeat?'heating in HC':'<span class="ok">HC avoided</span>';
  $('st').innerHTML=
- `<div class="row"><span>Mode</span><span class="big">${a.antMode}</span></div>
+ `<div class="row"><span>Mode</span><span class="big">${a.antMode}${a.antMode==='auto'?' ('+(a.autoOn?'active':'observation')+')':''}</span></div>
   <div class="row"><span>Decision</span><span class="big">${dec}</span></div>
   <div class="row"><span>Reason</span><span>${a.antReason||''}</span></div>
   <div class="row"><span>Estimated tank deficit</span><span>${(a.antDeficitKWh||0).toFixed(1)} kWh / ${a.capKWh.toFixed(1)}</span></div>
@@ -5099,6 +5299,7 @@ void appSetup() {
   antLoad(); // forecast history (daily need, solar, temperature)
   antHrLoad(); // forecast / actual per hour
   antShadeLoad(); // shading statistic
+  autoLoad(); // auto mode state (active / observation, counters, last 8 switches)
   heatLoad(); // heating log
   wdInit(); // HB/ERR pins driven as early as possible (low level)
   sosBoot(); // alarm left "in progress" in the SOS log = interrupted by this restart
