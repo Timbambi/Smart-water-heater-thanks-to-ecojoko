@@ -102,6 +102,11 @@ constexpr uint8_t  ANT_MIN_NEED_DAYS   = 4;
 constexpr uint8_t  ANT_MIN_REG_DAYS    = 8;     // minimum days to fit the temperature slope
 constexpr float    ANT_MIN_REG_SPREAD  = 3.0f;  // minimum temperature spread (degC) for the slope to be meaningful
 constexpr float    ANT_MAX_SLOPE       = 300.0f; // Wh/degC/day
+// Temperature slope = blend of a physical prior and the measurement, each weighted by its precision (no all-or-nothing threshold).
+// Prior: tank losses 2.19 kWh/24 h for a 45 degC difference (datasheet) = ~49 Wh/degC if the garage follows the outdoor temperature.
+// It only dominates while the measurement is noisy: the cleaner the data, the more the measurement wins (it can then be positive, e.g. summer).
+constexpr float    ANT_SLOPE_PRIOR     = -50.0f; // Wh/degC/day
+constexpr float    ANT_SLOPE_PRIOR_SD  = 100.0f; // uncertainty of the prior (Wh/degC/day)
 constexpr float    ANT_PV_RATIO        = 0.7f;   // starting coefficient = kWp x 0.7 (W per W/m2): system efficiency ~0.8 reduced by a margin for the house's own consumption (conservative)
 constexpr float    ANT_MIN_K_RAD       = 1500.0f; // minimum cumulated Wh/m2 to estimate the solar coefficient
 // Heating log (full mode): one segment = one continuous heating run (stops < HEAT_SEG_GAP_SEC are merged) with ONE reason.
@@ -520,6 +525,9 @@ struct AntState {
   float    needBase = 0.0f, slope = 0.0f, tRef = 0.0f, k = 0.0f, kSumRad = 0.0f, kLearn = 0.0f, kW = 0.0f; // k = effective coefficient; kLearn = learned only; kW = share of the learned part (0..1)
   float    tBase = NAN;   // average temperature of the cycles used to compute needBase (actual reference of the correction)
   bool     slopeValid = false, kValid = false;
+  float    slopeRaw = 0.0f, slopeSe = 0.0f, slopeR = 0.0f, slopeW = 0.0f; // measured slope alone (Wh/degC/day), its standard error, correlation, weight of the measurement in the retained slope (0..1)
+  float    tempCorrWh = 0.0f;  // temperature correction (Wh) applied to the last computed need (need - base)
+  uint8_t  slopeN = 0;         // number of days used for the regression
   uint8_t  needN = 0, kN = 0;
   // Current decision
   bool     valid = false, heat = true, force = false, heatPlan = false, forcing = false;
@@ -1890,6 +1898,37 @@ static void saveMonthly() {
   }
 }
 
+// Loads into rt.month* the total already stored for month mk (YYYYMM); if the month is not yet in
+// /monthly.json, resets the month counters to 0. Always sets rt.monthKey = mk.
+static void loadMonthInto(uint32_t mk) {
+  rt.monthKey = mk;
+  rt.monthHeatedSec = rt.monthRelayOnSec = rt.monthTier1Sec = rt.monthTier2Sec = rt.monthNightSec = 0;
+  rt.monthCycleWh = rt.monthPaidWh = rt.monthNativeEUR = rt.monthPaidEUR = 0.0f;
+  File in = LittleFS.open("/monthly.json", "r");
+  if (!in) return;
+  JsonDocument d;
+  DeserializationError err = deserializeJson(d, in);
+  in.close();
+  if (err || !d.is<JsonObject>()) return;
+  JsonArray a = d["months"].as<JsonArray>();
+  if (a.isNull()) return;
+  for (JsonObject m : a) {
+    if (m.isNull()) continue;
+    if ((uint32_t)(m["monthKey"] | 0) == mk) {
+      rt.monthHeatedSec  = m["heatedSec"]  | 0;
+      rt.monthRelayOnSec = m["relayOnSec"] | 0;
+      rt.monthTier1Sec   = m["tier1Sec"]   | 0;
+      rt.monthTier2Sec   = m["tier2Sec"]   | 0;
+      rt.monthNightSec   = m["nightSec"]   | 0;
+      rt.monthCycleWh    = (float)(m["energyKWh"] | 0.0f) * 1000.0f;
+      rt.monthPaidWh     = (float)(m["paidKWh"]   | 0.0f) * 1000.0f;
+      rt.monthNativeEUR  = m["nativeEUR"] | 0.0f;
+      rt.monthPaidEUR    = m["paidEUR"]   | 0.0f;
+      break;
+    }
+  }
+}
+
 // Called once when a cycle (day) closes, with that day's final totals, right
 // before the day counters reset to 0. Rolls the running month over if needed.
 static void accumulateMonth(uint32_t heatedSec, uint32_t relayOnSec, uint32_t tier1Sec,
@@ -1898,9 +1937,10 @@ static void accumulateMonth(uint32_t heatedSec, uint32_t relayOnSec, uint32_t ti
   uint32_t mk = monthKeyForClosingCycle();
   if (mk == 0) return; // invalid clock: the month cannot be dated, skip this accumulation
   if (rt.monthKey != mk) {
-    rt.monthKey = mk;
-    rt.monthHeatedSec = rt.monthRelayOnSec = rt.monthTier1Sec = rt.monthTier2Sec = rt.monthNightSec = 0;
-    rt.monthCycleWh = rt.monthPaidWh = rt.monthNativeEUR = rt.monthPaidEUR = 0.0f;
+    // Month rollover OR a failed restore at boot (clock not valid yet, reboot between the 1st at midnight and the
+    // end of off-peak hours...): resume from the total already stored for this month in /monthly.json if it exists,
+    // instead of starting from 0 (otherwise saveMonthly() would overwrite the month with this single day).
+    loadMonthInto(mk);
   }
   rt.monthHeatedSec  += heatedSec;
   rt.monthRelayOnSec += relayOnSec;
@@ -1943,32 +1983,9 @@ static void restoreCurrentHistory() {
 // Restores the in-progress month's running totals across a reboot, so a
 // mid-month restart doesn't wipe out days already committed to /monthly.json.
 static void restoreCurrentMonth() {
-  File in = LittleFS.open("/monthly.json", "r");
-  if (!in) return;
-  JsonDocument d;
-  DeserializationError err = deserializeJson(d, in);
-  in.close();
-  if (err || !d.is<JsonObject>()) return;
-  JsonArray a = d["months"].as<JsonArray>();
-  if (a.isNull()) return;
   uint32_t mk = monthKeyForToday();
   if (mk == 0) return;
-  for (JsonObject m : a) {
-    if (m.isNull()) continue;
-    if ((uint32_t)(m["monthKey"] | 0) == mk) {
-      rt.monthKey        = mk;
-      rt.monthHeatedSec  = m["heatedSec"]  | 0;
-      rt.monthRelayOnSec = m["relayOnSec"] | 0;
-      rt.monthTier1Sec   = m["tier1Sec"]   | 0;
-      rt.monthTier2Sec   = m["tier2Sec"]   | 0;
-      rt.monthNightSec   = m["nightSec"]   | 0;
-      rt.monthCycleWh    = (float)(m["energyKWh"] | 0.0f) * 1000.0f;
-      rt.monthPaidWh     = (float)(m["paidKWh"]   | 0.0f) * 1000.0f;
-      rt.monthNativeEUR  = m["nativeEUR"] | 0.0f;
-      rt.monthPaidEUR    = m["paidEUR"]   | 0.0f;
-      break;
-    }
-  }
+  loadMonthInto(mk);
 }
 
 /* ============================================================
@@ -2306,15 +2323,26 @@ static void antRefresh() {
   }
   ant.needN = nq;
   ant.slopeValid = false; ant.slope = 0.0f;
+  ant.slopeRaw = 0.0f; ant.slopeSe = 0.0f; ant.slopeR = 0.0f; ant.slopeW = 0.0f; ant.slopeN = nt;
   if (nt >= ANT_MIN_REG_DAYS && (tmax - tmin) >= ANT_MIN_REG_SPREAD) {
     float mx = 0.0f, my = 0.0f;
     for (uint8_t i = 0; i < nt; ++i) { mx += xs[i]; my += ys[i]; }
     mx /= nt; my /= nt;
     float cov = 0.0f, var = 0.0f;
     for (uint8_t i = 0; i < nt; ++i) { cov += (xs[i] - mx) * (ys[i] - my); var += (xs[i] - mx) * (xs[i] - mx); }
-    if (var > 1.0f) {
+    if (var > 1.0f && nt > 2) {
       float s = cov / var;
-      if (s < 0.0f) { ant.slope = fmaxf(s, -ANT_MAX_SLOPE); ant.slopeValid = true; ant.tRef = mx; }
+      float vy = 0.0f;
+      for (uint8_t i = 0; i < nt; ++i) vy += (ys[i] - my) * (ys[i] - my);
+      float sse = fmaxf(0.0f, vy - s * cov);                       // sum of squared residuals
+      float se = sqrtf((sse / (float)(nt - 2)) / var);             // standard error of the measured slope
+      se = fmaxf(se, 1.0f);
+      float wm = 1.0f / (se * se), wp = 1.0f / (ANT_SLOPE_PRIOR_SD * ANT_SLOPE_PRIOR_SD);
+      float post = (ANT_SLOPE_PRIOR * wp + s * wm) / (wp + wm);
+      ant.slopeRaw = s; ant.slopeSe = se; ant.slopeW = wm / (wp + wm);
+      ant.slopeR = (vy > 1.0f) ? fmaxf(-1.0f, fminf(1.0f, cov / sqrtf(var * vy))) : 0.0f;
+      ant.slope = fmaxf(-ANT_MAX_SLOPE, fminf(ANT_MAX_SLOPE, post));
+      ant.slopeValid = true; ant.tRef = mx;
     }
   }
   float sumRad = 0.0f, sumPot = 0.0f;
@@ -2351,6 +2379,7 @@ static float antNeedDayAt(uint32_t ne) {
   ant.needBase = base;
   ant.tBase = tBase;
   float need = base;
+  ant.tempCorrWh = 0.0f;
   if (ant.slopeValid && base > 0.0f) {
     float s = 0.0f;
     uint8_t n = 0;
@@ -2361,6 +2390,7 @@ static float antNeedDayAt(uint32_t ne) {
     if (n >= 12) {
       need = base + ant.slope * (s / (float)n - (isnan(tBase) ? ant.tRef : tBase));
       need = fminf(2.0f * base, fmaxf(0.5f * base, need));
+      ant.tempCorrWh = need - base;
     }
   }
   return need;
@@ -2525,9 +2555,9 @@ static void antCapturePrediction(uint32_t ne) {
   if (sinceHcEnd >= 180) return;
   if (!antWxFresh(ne)) return;
   if (ant.cycPredWh < 0.0f && ant.needN >= ANT_MIN_NEED_DAYS) {
-    float sb = ant.needBase, st = ant.tBase;
+    float sb = ant.needBase, st = ant.tBase, sc = ant.tempCorrWh;
     float need = antNeedDayAt(ne);
-    ant.needBase = sb; ant.tBase = st;
+    ant.needBase = sb; ant.tBase = st; ant.tempCorrWh = sc;
     if (need > 0.0f) ant.cycPredWh = need;
   }
   if (ant.cycPredSolWh < 0.0f && ant.kValid) {
@@ -3116,6 +3146,13 @@ void apiAnt() {
   d["needBaseKWh"]   = ant.needBase / 1000.0f;
   d["slopeWhPerC"]   = ant.slope;
   d["slopeValid"]    = ant.slopeValid;
+  d["slopeRaw"]      = ant.slopeRaw;      // measured slope alone
+  d["slopeSe"]       = ant.slopeSe;       // its uncertainty (+/-)
+  d["slopeR"]        = ant.slopeR;
+  d["slopeW"]        = ant.slopeW;        // weight of the measurement (0..1) against the prior
+  d["slopeN"]        = ant.slopeN;
+  d["slopePrior"]    = ANT_SLOPE_PRIOR;
+  d["tempCorrKWh"]   = ant.tempCorrWh / 1000.0f; // effect of temperature on the next cycle's need
   d["tRef"]          = isnan(ant.tBase) ? ant.tRef : ant.tBase; // reference actually used by the correction
   d["k"]             = ant.k;
   d["pvKwc"]         = cfg.pvKwc;
@@ -4235,7 +4272,7 @@ async function load(){
  $('learn').innerHTML=
  `<div class="row"><span>Usable need days</span><span>${a.antNeedDays} (4 minimum)</span></div>
   <div class="row"><span>Solar coefficient k</span><span class="${a.antKValid?'ok':'w'}">${a.antKValid?a.k.toFixed(3)+' W per W/m²'+(a.kW<1?' (start '+a.kInit.toFixed(1)+', '+Math.round(a.kW*100)+' % learned)':''):'in progress ('+a.antKDays+' d, '+Math.round(a.kSumRad)+'/1500 Wh/m²)'}</span></div>
-  <div class="row"><span>Temperature correction</span><span>${a.slopeValid?a.slopeWhPerC.toFixed(0)+' Wh/°C/day (ref. '+a.tRef.toFixed(1)+' °C)':'not calibrated yet'}</span></div>
+  <div class="row"><span>Temperature correction</span><span>${a.slopeValid?'applied: '+a.slopeWhPerC.toFixed(0)+' Wh/°C/day (ref. '+a.tRef.toFixed(1)+' °C) → '+(a.tempCorrKWh>=0?'+':'')+a.tempCorrKWh.toFixed(2)+' kWh on the next need<br><small>measured '+a.slopeRaw.toFixed(0)+' ± '+a.slopeSe.toFixed(0)+' (r='+a.slopeR.toFixed(2)+', '+a.slopeN+' d), prior '+a.slopePrior.toFixed(0)+', measurement weight '+Math.round(a.slopeW*100)+' %</small>':'not calibrated yet (not enough days or temperature spread)'}</span></div>
   <div class="row"><span>Model / actual gap</span><span>×${a.errRatio.toFixed(2)}</span></div>`;
  {const sh=a.shade||{f:[],n:[]},rows=[];
   for(let u=0;u<24;u++){const d=new Date();d.setUTCHours(u,0,0,0);rows.push({lh:d.getHours(),f:(sh.f||[])[u],n:(sh.n||[])[u]||0})}
