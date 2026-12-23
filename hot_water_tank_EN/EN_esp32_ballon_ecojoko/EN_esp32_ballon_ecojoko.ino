@@ -19,7 +19,7 @@
 
 // Program version: increment by hand on every change (format YYYY.MM.DD-n, comparable as text).
 // FW_BUILD changes by itself on every compilation: if the time shown in System has not moved, the flash did not go through.
-static const char FW_VERSION[] = "2026.11.23-1";
+static const char FW_VERSION[] = "2026.12.23-1";
 static const char FW_BUILD[]   = __DATE__ " " __TIME__;
 constexpr uint32_t CONTROL_PERIOD_MS = 5000; // Control loop frequency (5 s)
 constexpr uint32_t MIN_OFF_TO_ON_MS = 60000; // Minimum 1 min between an OFF and the next ON
@@ -52,8 +52,8 @@ constexpr uint32_t WIFI_RECONNECT_AFTER_MS = 20000;
 constexpr uint8_t  NETWORK_BACKOFF_AFTER_FAILURES = 3;
 constexpr uint32_t NETWORK_BACKOFF_MAX_MS = 60000;
 constexpr uint32_t ERROR_CLEAR_DELAY_MS = 30000;
-constexpr uint16_t MONTHLY_HISTORY_MAX = 60; // 5 years of monthly recap (~230 bytes/entry, ~14 KB in total); the yearly recap is derived from it
-constexpr uint8_t  YEARLY_HISTORY_MAX = 5;   // number of years shown in the yearly recap (sum of the months of /monthly.json)
+constexpr uint16_t MONTHLY_HISTORY_MAX = 36; // 3 years of monthly detail (~250 bytes/entry, ~9 KB); beyond that, a month leaving the window is folded into /yearly.json
+constexpr uint8_t  YEARLY_HISTORY_MAX = 10;  // 10 years of yearly recap: /yearly.json (folded months) + months still present in /monthly.json
 // LittleFS memory guard: below this free-space threshold, history is purged (oldest first).
 // Never touched: /config.json, /index.html, /eco_gateway.json, /boot_log.txt, /sos_log.json.
 constexpr size_t   STORAGE_MIN_FREE_BYTES = 32768;
@@ -160,7 +160,7 @@ struct AntHr {
 struct ImpRow {
   uint32_t key = 0;
   uint32_t u[5] = {0, 0, 0, 0, 0};
-  float    f[6] = {0, 0, 0, 0, 0, 0};
+  float    f[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   char     mode[12] = "auto";
 };
 
@@ -327,6 +327,13 @@ struct Runtime {
   // Replace the former estimate duration x nominal power (cfg.heaterW).
   float    cycleWh = 0.0f, paidWh = 0.0f, nativeEUR = 0.0f, paidEUR = 0.0f;
   float    monthCycleWh = 0.0f, monthPaidWh = 0.0f, monthNativeEUR = 0.0f, monthPaidEUR = 0.0f;
+  // Energy meter of the module (aenergy.total, Wh): a CHECK of the counting above only, never blocking.
+  // meterLastWh = last value read (NAN = unknown); meterCycleWh = delta accumulated over the cycle; meterOk = at least one valid delta this cycle.
+  double   meterLastWh = NAN;
+  float    meterCycleWh = 0.0f;
+  bool     meterOk = false;
+  float    meterRefBaseWh = 0.0f; // cycleWh au moment ou le compteur a commence a etre suivi ce cycle (comparaison sur la meme periode)
+  float    monthMeterWh = 0.0f, monthMeterRefWh = 0.0f; // meter total of the month, and energy computed over the same days (for comparison)
   uint32_t lastTick             = 0, lowPowerSince  = 0;
   uint32_t lastHistorySave      = 0;
   uint32_t lastStateChangeMs    = 0; // time of the last ON->OFF transition (for the debounce)
@@ -664,8 +671,12 @@ static uint32_t networkBackoffMs(uint8_t failCount) {
   return delayMs;
 }
 
+// Marge de 600 ms : depuis que lastTick avance de dt*1000 (sans derive), l'ecart reel entre deux ticks varie de quelques centaines
+// de ms autour de CONTROL_PERIOD_MS. Sans marge, un poll tombait souvent 1 a 200 ms "trop tot", le tick suivant n'interrogeait pas
+// le Shelly et ce tick n'etait compte ni en chauffe, ni en energie (environ 1 tick sur 3 perdu). Le backoff apres echecs est inchange.
+constexpr uint32_t NETWORK_POLL_SLACK_MS = 600;
 static bool networkPollDue(uint32_t lastPollMs, uint8_t failCount, uint32_t now) {
-  return lastPollMs == 0 || (uint32_t)(now - lastPollMs) >= networkBackoffMs(failCount);
+  return lastPollMs == 0 || (uint32_t)(now - lastPollMs) + NETWORK_POLL_SLACK_MS >= networkBackoffMs(failCount);
 }
 
 // Automatic restart: Ecojoko unreachable (Wi-Fi OK) for more than 30 min. The backoff is NOT modified.
@@ -1102,6 +1113,20 @@ static void shellyCmdService(uint32_t now) {
   Serial.printf("[Shelly] FINAL_RESULT=FAILURE command=%s not confirmed after %u attempts\n", on ? "ON" : "OFF", SHELLY_MAX_ATTEMPTS);
 }
 
+// Energy meter of the module (Wh). The delta between two reads is added to meterCycleWh. A value that goes backwards (module reset)
+// or an absurd jump (> 50 kWh between two reads) only redefines the reference. No error, no blocking: optional field.
+// Energie calculee par l'ESP32 sur la periode ou le compteur du module a ete suivi (0 si pas de mesure).
+static inline float meterRefWh() { return rt.meterOk ? fmaxf(0.0f, rt.cycleWh - rt.meterRefBaseWh) : 0.0f; }
+
+static void meterFeed(double total) {
+  if (!std::isfinite(total) || total < 0.0) return;
+  if (!std::isnan(rt.meterLastWh) && total >= rt.meterLastWh) {
+    double d = total - rt.meterLastWh;
+    if (d <= 50000.0) { if (!rt.meterOk) rt.meterRefBaseWh = rt.cycleWh; rt.meterCycleWh += (float)d; rt.meterOk = true; }
+  }
+  rt.meterLastWh = total;
+}
+
 static bool readShelly(const char *origin) {
   DiagPhaseScope phase("shelly_read");
   if (cfg.mode == "monitor") { 
@@ -1208,6 +1233,7 @@ static bool readShelly(const char *origin) {
   rt.shellyConnected = true; 
   rt.shellyOn        = d["output"] | false; 
   rt.shellyW         = (float)(d["apower"] | 0.0);
+  { JsonVariant mv = d["aenergy"]["total"]; if (mv.is<double>()) meterFeed(mv.as<double>()); }
   // Shelly internal temperature and overheating error (optional fields: their absence is not an error).
   JsonVariant tv = d["temperature"]["tC"];
   rt.shellyT = tv.is<float>() ? tv.as<float>() : NAN;
@@ -1682,9 +1708,9 @@ static void removeStaleTmpFiles() {
   for (uint8_t i = 0; i < n; i++) LittleFS.remove(names[i]);
 }
 
-/* ---------- Yearly recap: sum of the months of /monthly.json (no dedicated file) ---------- */
+/* ---------- Yearly recap: /yearly.json (folded months) + months still present in /monthly.json ---------- */
 static const char *const TOTAL_KEYS_SEC[] = {"heatedSec", "relayOnSec", "tier1Sec", "tier2Sec", "nightSec"};
-static const char *const TOTAL_KEYS_F[]   = {"energyKWh", "nativeEUR", "paidKWh", "paidEUR", "savedKWh", "savedEUR"};
+static const char *const TOTAL_KEYS_F[]   = {"energyKWh", "nativeEUR", "paidKWh", "paidEUR", "savedKWh", "savedEUR", "meterKWh", "meterRefKWh"};
 
 // dst += src, field by field (missing field = 0).
 static void addTotals(JsonObject dst, JsonObject src) {
@@ -1697,6 +1723,73 @@ static JsonObject yearEntry(JsonArray years, uint32_t yearKey) {
   JsonObject n = years.add<JsonObject>();
   n["yearKey"] = yearKey;
   return n;
+}
+
+/* /yearly.json = { "years":[{yearKey, totaux...}], "foldedUpTo":YYYYMM, "lastCycle":cycleId }
+   - years: totals of the months that LEFT /monthly.json (older than MONTHLY_HISTORY_MAX), grouped by year.
+   - foldedUpTo: last folded month; a month <= foldedUpTo is never added twice (neither when folding nor in the yearly display),
+     even if the ESP32 stopped between the write of this file and that of /monthly.json.
+   - lastCycle: last day (cycle) already added to the monthly recap; used to catch up a missed day after a restart. */
+static void yearlyLoad(JsonDocument &d) {
+  File in = LittleFS.open("/yearly.json", "r");
+  if (in) {
+    DeserializationError e = deserializeJson(d, in);
+    in.close();
+    if (e) d.clear();
+  }
+  if (!d["years"].is<JsonArray>()) d["years"].to<JsonArray>();
+}
+
+static bool yearlySave(JsonDocument &d) {
+  JsonArray ys = d["years"].as<JsonArray>();
+  while (ys.size() > YEARLY_HISTORY_MAX) ys.remove(0);
+  return writeJsonAtomic("/yearly.json", d);
+}
+
+// Folds the n oldest months of the array into /yearly.json (call BEFORE removing them from /monthly.json).
+// Returns false if the write fails: the caller must then NOT delete those months.
+static bool yearlyFoldOldest(JsonArray months, size_t n) {
+  if (n == 0 || months.size() < n) return true;
+  JsonDocument y;
+  yearlyLoad(y);
+  uint32_t folded = y["foldedUpTo"] | 0;
+  JsonArray ys = y["years"].as<JsonArray>();
+  size_t i = 0;
+  bool changed = false;
+  for (JsonObject m : months) {
+    if (i++ >= n) break;
+    uint32_t mk = m["monthKey"] | 0;
+    if (mk == 0 || mk <= folded) continue;
+    addTotals(yearEntry(ys, mk / 100), m);
+    folded = mk;
+    changed = true;
+  }
+  if (!changed) return true;
+  y["foldedUpTo"] = folded;
+  return yearlySave(y);
+}
+
+// Keeps the keepNewest most recent months of /monthly.json; the others are first folded into /yearly.json.
+static bool trimMonthlyFold(size_t keepNewest) {
+  File in = LittleFS.open("/monthly.json", "r");
+  if (!in) return false;
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, in);
+  in.close();
+  if (err || !doc["months"].is<JsonArray>()) return false;
+  JsonArray arr = doc["months"].as<JsonArray>();
+  if (arr.size() <= keepNewest) return false;
+  if (!yearlyFoldOldest(arr, arr.size() - keepNewest)) return false;
+  while (arr.size() > keepNewest) arr.remove(0);
+  return writeJsonAtomic("/monthly.json", doc);
+}
+
+static void yearlyMarkCycle(uint32_t cid) {
+  JsonDocument y;
+  yearlyLoad(y);
+  if ((uint32_t)(y["lastCycle"] | 0) >= cid) return;
+  y["lastCycle"] = cid;
+  yearlySave(y);
 }
 
 // Guard: if free memory drops below STORAGE_MIN_FREE_BYTES, purge the history
@@ -1718,8 +1811,8 @@ static void purgeHistoryIfLow() {
   // 1. detailed days: the months already summarise them
   if (!enough() && trimJsonArrayFile("/history.json", "days", PURGE_KEEP_DAYS)) mark("days");
   // 2. oldest months (the yearly recap is derived from them: the oldest years get shorter)
-  if (!enough() && trimJsonArrayFile("/monthly.json", "months", PURGE_KEEP_MONTHS_1)) mark("months<=24");
-  if (!enough() && trimJsonArrayFile("/monthly.json", "months", PURGE_KEEP_MONTHS_2)) mark("months<=3");
+  if (!enough() && trimMonthlyFold(PURGE_KEEP_MONTHS_1)) mark("months<=24");
+  if (!enough() && trimMonthlyFold(PURGE_KEEP_MONTHS_2)) mark("months<=3");
 
   size_t freeAfter = fsFreeBytes();
   if (done.length()) {
@@ -1755,6 +1848,32 @@ static void fillHistoryEntry(JsonObject o) {
   o["savedKWh"]  = (rt.cycleWh - rt.paidWh) / 1000.0f;   // energy covered by solar (physical quantity)
   o["savedEUR"]  = rt.nativeEUR - rt.paidEUR;            // "saved" = natively - actually paid
   o["mode"]     = cfg.mode;
+  // Check: energy read on the module's meter (0 = no measurement this cycle) and energy computed over the same period.
+  o["meterKWh"]    = rt.meterOk ? rt.meterCycleWh / 1000.0f : 0.0f;
+  o["meterRefKWh"] = meterRefWh() / 1000.0f;
+  if (!std::isnan(rt.meterLastWh)) o["meterTotalWh"] = rt.meterLastWh; // last meter value: exact resume after a restart
+}
+
+// Snapshot of the counters at the last successful write of /history.json: the periodic save (10 min) is
+// skipped if nothing changed (tank idle), so the flash is not worn for nothing. Forced saves are unchanged.
+static struct HistSnap {
+  uint32_t cyc = 0, h = 0, r = 0, t1 = 0, t2 = 0, n = 0, wh = 0, pwh = 0, mwh = 0;
+  int32_t  ne = 0, pe = 0;
+  char     mode[12] = "";
+} histSnap;
+static void histSnapTake() {
+  histSnap.cyc = rt.cycleId; histSnap.h = rt.heatedSec; histSnap.r = rt.relayOnSec;
+  histSnap.t1 = rt.tier1Sec; histSnap.t2 = rt.tier2Sec; histSnap.n = rt.nightSec;
+  histSnap.wh = (uint32_t)rt.cycleWh; histSnap.pwh = (uint32_t)rt.paidWh; histSnap.mwh = (uint32_t)(rt.meterCycleWh * 10.0f);
+  histSnap.ne = (int32_t)(rt.nativeEUR * 10000.0f); histSnap.pe = (int32_t)(rt.paidEUR * 10000.0f);
+  strncpy(histSnap.mode, cfg.mode.c_str(), sizeof(histSnap.mode) - 1); histSnap.mode[sizeof(histSnap.mode) - 1] = 0;
+}
+static bool histChanged() {
+  return histSnap.cyc != rt.cycleId || histSnap.h != rt.heatedSec || histSnap.r != rt.relayOnSec || histSnap.t1 != rt.tier1Sec ||
+         histSnap.t2 != rt.tier2Sec || histSnap.n != rt.nightSec || histSnap.wh != (uint32_t)rt.cycleWh ||
+         histSnap.pwh != (uint32_t)rt.paidWh || histSnap.mwh != (uint32_t)(rt.meterCycleWh * 10.0f) ||
+         histSnap.ne != (int32_t)(rt.nativeEUR * 10000.0f) || histSnap.pe != (int32_t)(rt.paidEUR * 10000.0f) ||
+         strncmp(histSnap.mode, cfg.mode.c_str(), sizeof(histSnap.mode) - 1) != 0;
 }
 
 static void saveHistory() {
@@ -1785,6 +1904,9 @@ static void saveHistory() {
         dst["savedKWh"]   = src["savedKWh"] | 0.0f;
         dst["savedEUR"]   = src["savedEUR"] | 0.0f;
         dst["mode"]       = src["mode"] | "auto";
+        dst["meterKWh"]    = src["meterKWh"] | 0.0f;
+        dst["meterRefKWh"] = src["meterRefKWh"] | 0.0f;
+        if (src["meterTotalWh"].is<double>()) dst["meterTotalWh"] = src["meterTotalWh"].as<double>();
       }
     } else if (err) {
       Serial.printf("[History] Invalid JSON ignored: %s\n", err.c_str());
@@ -1815,6 +1937,8 @@ static void saveHistory() {
     if (!written || !LittleFS.rename("/history.tmp", "/history.json")) {
       LittleFS.remove("/history.tmp");
       reportError("Failed to write /history.json", ERROR_STORAGE);
+    } else {
+      histSnapTake();
     }
   } else {
     reportError("Unable to write /history.json", ERROR_STORAGE);
@@ -1822,9 +1946,16 @@ static void saveHistory() {
   rt.lastHistorySave = millis(); 
 }
 
+// Periodic save: only if something changed since the last successful write.
+static void saveHistoryIfDue() {
+  if ((uint32_t)(millis() - rt.lastHistorySave) < HISTORY_SAVE_PERIOD_MS) return;
+  if (histChanged()) saveHistory(); else rt.lastHistorySave = millis();
+}
+
 static void fillMonthlyEntry(JsonObject o, uint32_t monthKey, uint32_t heatedSec, uint32_t relayOnSec,
                               uint32_t tier1Sec, uint32_t tier2Sec, uint32_t nightSec,
-                              float cycleWh, float paidWh, float nativeEUR, float paidEUR) {
+                              float cycleWh, float paidWh, float nativeEUR, float paidEUR,
+                              float meterWh = 0.0f, float meterRefWh = 0.0f) {
   o["monthKey"]   = monthKey;
   o["heatedSec"]  = heatedSec;
   o["relayOnSec"] = relayOnSec;
@@ -1837,6 +1968,8 @@ static void fillMonthlyEntry(JsonObject o, uint32_t monthKey, uint32_t heatedSec
   o["paidEUR"]    = paidEUR;
   o["savedKWh"]   = (cycleWh - paidWh) / 1000.0f;
   o["savedEUR"]   = nativeEUR - paidEUR;
+  o["meterKWh"]    = meterWh / 1000.0f;
+  o["meterRefKWh"] = meterRefWh / 1000.0f;
 }
 
 // Persist the running current-month totals (rt.month*) into /monthly.json,
@@ -1846,6 +1979,16 @@ static void saveMonthly() {
   purgeHistoryIfLow();
   JsonDocument doc;
   JsonArray months = doc["months"].to<JsonArray>();
+  // The current month is inserted at its place (ascending monthKey order), even after a catch-up of an older month.
+  bool curAdded = false;
+  auto addCur = [&]() {
+    JsonObject e = months.add<JsonObject>();
+    fillMonthlyEntry(e, rt.monthKey, rt.monthHeatedSec, rt.monthRelayOnSec,
+                     rt.monthTier1Sec, rt.monthTier2Sec, rt.monthNightSec,
+                     rt.monthCycleWh, rt.monthPaidWh, rt.monthNativeEUR, rt.monthPaidEUR,
+                     rt.monthMeterWh, rt.monthMeterRefWh);
+    curAdded = true;
+  };
   File in = LittleFS.open("/monthly.json", "r");
   if (in) {
     JsonDocument tmp;
@@ -1855,7 +1998,9 @@ static void saveMonthly() {
       JsonArray sourceMonths = tmp["months"].as<JsonArray>();
       for (JsonObject src : sourceMonths) {
         if (src.isNull()) continue;
-        if ((uint32_t)(src["monthKey"] | 0) == rt.monthKey) continue; // replaced by the up-to-date version below
+        uint32_t sk = src["monthKey"] | 0;
+        if (sk == rt.monthKey) continue; // replaced by the up-to-date version
+        if (!curAdded && sk > rt.monthKey) addCur();
         // Already closed month: re-serialised as is, never recomputed with the
         // current tariffs (otherwise a tariff change would retroactively
         // distort past months).
@@ -1872,18 +2017,24 @@ static void saveMonthly() {
         dst["paidEUR"]    = src["paidEUR"]    | 0.0f;
         dst["savedKWh"]   = src["savedKWh"]   | 0.0f;
         dst["savedEUR"]   = src["savedEUR"]   | 0.0f;
+        dst["meterKWh"]    = src["meterKWh"]    | 0.0f;
+        dst["meterRefKWh"] = src["meterRefKWh"] | 0.0f;
       }
     } else if (err) {
       Serial.printf("[Monthly] Invalid JSON ignored: %s\n", err.c_str());
     }
   }
 
-  JsonObject entry = months.add<JsonObject>();
-  fillMonthlyEntry(entry, rt.monthKey, rt.monthHeatedSec, rt.monthRelayOnSec,
-                   rt.monthTier1Sec, rt.monthTier2Sec, rt.monthNightSec,
-                   rt.monthCycleWh, rt.monthPaidWh, rt.monthNativeEUR, rt.monthPaidEUR);
+  if (!curAdded) addCur();
 
-  while (months.size() > MONTHLY_HISTORY_MAX) months.remove(0);
+  // Beyond MONTHLY_HISTORY_MAX, the oldest months are folded into /yearly.json before being deleted.
+  if (months.size() > MONTHLY_HISTORY_MAX) {
+    if (yearlyFoldOldest(months, months.size() - MONTHLY_HISTORY_MAX)) {
+      while (months.size() > MONTHLY_HISTORY_MAX) months.remove(0);
+    } else {
+      reportError("Yearly fold impossible (/yearly.json): oldest months kept this time", ERROR_STORAGE);
+    }
+  }
 
   File out = LittleFS.open("/monthly.tmp", "w");
   if (out) {
@@ -1904,6 +2055,7 @@ static void loadMonthInto(uint32_t mk) {
   rt.monthKey = mk;
   rt.monthHeatedSec = rt.monthRelayOnSec = rt.monthTier1Sec = rt.monthTier2Sec = rt.monthNightSec = 0;
   rt.monthCycleWh = rt.monthPaidWh = rt.monthNativeEUR = rt.monthPaidEUR = 0.0f;
+  rt.monthMeterWh = rt.monthMeterRefWh = 0.0f;
   File in = LittleFS.open("/monthly.json", "r");
   if (!in) return;
   JsonDocument d;
@@ -1924,6 +2076,8 @@ static void loadMonthInto(uint32_t mk) {
       rt.monthPaidWh     = (float)(m["paidKWh"]   | 0.0f) * 1000.0f;
       rt.monthNativeEUR  = m["nativeEUR"] | 0.0f;
       rt.monthPaidEUR    = m["paidEUR"]   | 0.0f;
+      rt.monthMeterWh    = (float)(m["meterKWh"]    | 0.0f) * 1000.0f;
+      rt.monthMeterRefWh = (float)(m["meterRefKWh"] | 0.0f) * 1000.0f;
       break;
     }
   }
@@ -1933,13 +2087,16 @@ static void loadMonthInto(uint32_t mk) {
 // before the day counters reset to 0. Rolls the running month over if needed.
 static void accumulateMonth(uint32_t heatedSec, uint32_t relayOnSec, uint32_t tier1Sec,
                              uint32_t tier2Sec, uint32_t nightSec,
-                             float cycleWh, float paidWh, float nativeEUR, float paidEUR) {
-  uint32_t mk = monthKeyForClosingCycle();
-  if (mk == 0) return; // invalid clock: the month cannot be dated, skip this accumulation
+                             float cycleWh, float paidWh, float nativeEUR, float paidEUR,
+                             float meterWh = 0.0f, float meterRefWh = 0.0f,
+                             uint32_t cycleId = 0, uint32_t mkForce = 0) {
+  // mkForce: imposed month (catch-up of a missed day after a restart); otherwise the month of the cycle that just closed.
+  uint32_t mk = mkForce ? mkForce : monthKeyForClosingCycle();
+  if (mk == 0) return; // invalid clock: the month cannot be dated, this accumulation is skipped
   if (rt.monthKey != mk) {
-    // Month rollover OR a failed restore at boot (clock not valid yet, reboot between the 1st at midnight and the
-    // end of off-peak hours...): resume from the total already stored for this month in /monthly.json if it exists,
-    // instead of starting from 0 (otherwise saveMonthly() would overwrite the month with this single day).
+    // Month change OR failed restore at boot (clock not yet valid, reboot between the 1st at midnight
+    // and the end of off-peak hours...): start again from the total already stored for this month in /monthly.json if any,
+    // instead of from 0 (otherwise saveMonthly() would overwrite the month with this single day).
     loadMonthInto(mk);
   }
   rt.monthHeatedSec  += heatedSec;
@@ -1951,7 +2108,10 @@ static void accumulateMonth(uint32_t heatedSec, uint32_t relayOnSec, uint32_t ti
   rt.monthPaidWh     += paidWh;
   rt.monthNativeEUR  += nativeEUR;
   rt.monthPaidEUR    += paidEUR;
+  rt.monthMeterWh    += meterWh;
+  rt.monthMeterRefWh += meterRefWh;
   saveMonthly();
+  if (cycleId) yearlyMarkCycle(cycleId); // this day is now counted in the monthly recap
 }
 
 static void restoreCurrentHistory() {
@@ -1975,6 +2135,12 @@ static void restoreCurrentHistory() {
       rt.paidWh    = (float)(day["paidKWh"]   | 0.0f) * 1000.0f;
       rt.nativeEUR = day["nativeEUR"] | 0.0f;
       rt.paidEUR   = day["paidEUR"]   | 0.0f;
+      // Module meter: exact resume (delta since the last stored value, so the energy during the downtime is counted).
+      if (rt.meterCycleWh <= 0.0f && !rt.meterOk) {
+        float mk = day["meterKWh"] | 0.0f, mr = day["meterRefKWh"] | 0.0f;
+        if (mk > 0.0f && mr > 0.0f) { rt.meterCycleWh = mk * 1000.0f; rt.meterOk = true; rt.meterRefBaseWh = rt.cycleWh - mr * 1000.0f; }
+        if (day["meterTotalWh"].is<double>()) rt.meterLastWh = day["meterTotalWh"].as<double>();
+      }
       break;
     }
   }
@@ -1986,6 +2152,54 @@ static void restoreCurrentMonth() {
   uint32_t mk = monthKeyForToday();
   if (mk == 0) return;
   loadMonthInto(mk);
+}
+
+// Month (YYYYMM) of cycle day cid (year*1000 + day of year, 0 = 1 January).
+static uint32_t cycleMonthKey(uint32_t cid) {
+  tm t = {};
+  t.tm_year = (int)(cid / 1000UL) - 1900;
+  t.tm_mon  = 0;
+  t.tm_mday = 1 + (int)(cid % 1000UL);
+  t.tm_hour = 12;
+  mktime(&t);
+  return (uint32_t)(t.tm_year + 1900) * 100UL + (uint32_t)(t.tm_mon + 1);
+}
+
+// At startup (rt.cycleId == 0), adds to the monthly recap the already closed days of /history.json that are not in it yet:
+// typically the ESP32 was off or restarted at the cycle change (end of off-peak hours), so accumulateMonth()
+// was not called for the previous day. Marker: lastCycle of /yearly.json (last day already counted).
+static void catchUpMonthly(uint32_t currentCycle) {
+  JsonDocument y;
+  yearlyLoad(y);
+  uint32_t last = y["lastCycle"] | 0;
+  File in = LittleFS.open("/history.json", "r");
+  if (!in) return;
+  JsonDocument h;
+  DeserializationError err = deserializeJson(h, in);
+  in.close();
+  if (err || !h["days"].is<JsonArray>()) return;
+  JsonArray days = h["days"].as<JsonArray>();
+  if (last == 0) {
+    // First start with this version: past days are assumed to be already counted (that was the normal behaviour).
+    uint32_t mx = 0;
+    for (JsonObject d : days) { uint32_t id = d["cycleId"] | 0; if (id < currentCycle && id > mx) mx = id; }
+    if (mx) { y["lastCycle"] = mx; yearlySave(y); }
+    return;
+  }
+  bool any = false;
+  for (JsonObject d : days) {
+    uint32_t id = d["cycleId"] | 0;
+    if (id <= last || id >= currentCycle) continue;
+    uint32_t mk = cycleMonthKey(id);
+    if (mk == 0) continue;
+    float mkWh = (float)(d["meterKWh"] | 0.0f) * 1000.0f, mrWh = (float)(d["meterRefKWh"] | 0.0f) * 1000.0f;
+    accumulateMonth(d["heatedSec"] | 0, d["relayOnSec"] | 0, d["tier1Sec"] | 0, d["tier2Sec"] | 0, d["nightSec"] | 0,
+                    (float)(d["energyKWh"] | 0.0f) * 1000.0f, (float)(d["paidKWh"] | 0.0f) * 1000.0f,
+                    d["nativeEUR"] | 0.0f, d["paidEUR"] | 0.0f, mkWh, mrWh, id, mk);
+    Serial.printf("[Monthly] catch-up of day %lu (missing from the monthly recap after a stop)\n", (unsigned long)id);
+    any = true;
+  }
+  if (any) restoreCurrentMonth(); // reload the CURRENT month counters (the catch-up may have loaded an older month)
 }
 
 /* ============================================================
@@ -3364,13 +3578,17 @@ void tick(uint32_t dt) {
   if (currentCycle != rt.cycleId) {
     if (rt.cycleId != 0) {
       accumulateMonth(rt.heatedSec, rt.relayOnSec, rt.tier1Sec, rt.tier2Sec, rt.nightSec,
-                       rt.cycleWh, rt.paidWh, rt.nativeEUR, rt.paidEUR);
+                       rt.cycleWh, rt.paidWh, rt.nativeEUR, rt.paidEUR,
+                       rt.meterOk ? rt.meterCycleWh : 0.0f, meterRefWh(), rt.cycleId);
       antCycleClose(rt.cycleId); // records the need / solar / temperature of the cycle that is closing
+    } else {
+      catchUpMonthly(currentCycle); // startup: closed days not yet counted in the monthly recap
     }
     heatSegClose(); relayIvClose(); if (heatDirty) heatSave(); // a heating run (or a relay on) in progress does not cross the cycle change
     rt.cycleId = currentCycle;
     rt.heatedSec = 0; rt.tier1Sec = 0; rt.tier2Sec = 0; rt.nightSec = 0; rt.relayOnSec = 0;
     rt.cycleWh = 0.0f; rt.paidWh = 0.0f; rt.nativeEUR = 0.0f; rt.paidEUR = 0.0f;
+    rt.meterCycleWh = 0.0f; rt.meterOk = false; rt.meterRefBaseWh = 0.0f; // meterLastWh is kept: the reference continues from one cycle to the next
     restoreCurrentHistory(); // Resume after a restart in the same local quota day.
     Serial.printf("[Quota] new local cycle=%lu, counter restored=%lus\n",
                   (unsigned long)rt.cycleId, (unsigned long)rt.heatedSec);
@@ -3404,13 +3622,13 @@ void tick(uint32_t dt) {
     accumulateEnergyCost(dt, inHC(nowMin()));
     rt.state = heating ? "MANUAL" : "MANUAL_STOPPED";
     
-    if (millis() - rt.lastHistorySave >= HISTORY_SAVE_PERIOD_MS) saveHistory();
+    saveHistoryIfDue();
     return;
   }
 
   if (cfg.mode == "monitor") {
     rt.state = "MONITOR";
-    if (millis() - rt.lastHistorySave >= HISTORY_SAVE_PERIOD_MS) saveHistory();
+    saveHistoryIfDue();
     return;
   } 
 
@@ -3477,7 +3695,7 @@ void tick(uint32_t dt) {
     else if (tier1 || antForce) rt.state = heating ? "FULL_OPTIMAL_HEATING" : "FULL_OPTIMAL_WAITING";
     else rt.state = "FULL_STOPPED";
 
-    if (millis() - rt.lastHistorySave >= HISTORY_SAVE_PERIOD_MS) saveHistory();
+    saveHistoryIfDue();
     return;
   }
 
@@ -3549,7 +3767,7 @@ void tick(uint32_t dt) {
   else if (!hc && !quota) rt.state = heating ? "OPTIMAL_HEATING" : "OPTIMAL_WAITING";
   else rt.state = "STOPPED";
 
-  if (millis() - rt.lastHistorySave >= HISTORY_SAVE_PERIOD_MS) saveHistory();
+  saveHistoryIfDue();
 }
 
 /* ============================================================
@@ -3896,12 +4114,14 @@ void apiMonthly() {
           float mergedPaidWh    = (float)(src["paidKWh"]   | 0.0f) * 1000.0f + rt.paidWh;
           float mergedNativeEUR = (float)(src["nativeEUR"] | 0.0f) + rt.nativeEUR;
           float mergedPaidEUR   = (float)(src["paidEUR"]   | 0.0f) + rt.paidEUR;
+          float mergedMeterWh = (float)(src["meterKWh"]    | 0.0f) * 1000.0f + (rt.meterOk ? rt.meterCycleWh : 0.0f);
+          float mergedMeterRef = (float)(src["meterRefKWh"] | 0.0f) * 1000.0f + (meterRefWh());
           fillMonthlyEntry(dst, mk, (uint32_t)(src["heatedSec"] | 0) + rt.heatedSec,
                             (uint32_t)(src["relayOnSec"] | 0) + rt.relayOnSec,
                             (uint32_t)(src["tier1Sec"] | 0) + rt.tier1Sec,
                             (uint32_t)(src["tier2Sec"] | 0) + rt.tier2Sec,
                             (uint32_t)(src["nightSec"] | 0) + rt.nightSec,
-                            mergedCycleWh, mergedPaidWh, mergedNativeEUR, mergedPaidEUR);
+                            mergedCycleWh, mergedPaidWh, mergedNativeEUR, mergedPaidEUR, mergedMeterWh, mergedMeterRef);
         } else {
           // Closed month: re-serialised as is, never recomputed with the current tariffs.
           dst["monthKey"]   = mk;
@@ -3916,6 +4136,8 @@ void apiMonthly() {
           dst["paidEUR"]    = src["paidEUR"]    | 0.0f;
           dst["savedKWh"]   = src["savedKWh"]   | 0.0f;
           dst["savedEUR"]   = src["savedEUR"]   | 0.0f;
+          dst["meterKWh"]    = src["meterKWh"]    | 0.0f;
+          dst["meterRefKWh"] = src["meterRefKWh"] | 0.0f;
         }
       }
     }
@@ -3924,20 +4146,31 @@ void apiMonthly() {
     // First day of the month: no closed month recorded yet, only today is shown.
     JsonObject dst = months.add<JsonObject>();
     fillMonthlyEntry(dst, todayKey, rt.heatedSec, rt.relayOnSec, rt.tier1Sec, rt.tier2Sec, rt.nightSec,
-                      rt.cycleWh, rt.paidWh, rt.nativeEUR, rt.paidEUR);
+                      rt.cycleWh, rt.paidWh, rt.nativeEUR, rt.paidEUR,
+                      rt.meterOk ? rt.meterCycleWh : 0.0f, meterRefWh());
   }
   String out;
   serializeJson(doc, out);
   server.send(200, "application/json", out);
 }
 
-// Serves the yearly recap: sum of the months of /monthly.json per calendar year (closed months and the
-// in-progress month), plus today's in-progress cycle - same "live" logic as apiMonthly().
-// The 60 months kept cover 5 years; the oldest year may be partial and is dropped
-// beyond YEARLY_HISTORY_MAX years.
+// Serves the yearly recap (10 years): /yearly.json (months older than MONTHLY_HISTORY_MAX, folded per year) + the months
+// still present in /monthly.json (closed and in progress) + the current cycle - same "live" logic as apiMonthly().
+// A month <= foldedUpTo is not added a second time (it is already in /yearly.json).
 void apiYearly() {
   JsonDocument doc;
   JsonArray years = doc["years"].to<JsonArray>();
+  uint32_t folded = 0;
+  {
+    JsonDocument yd;
+    yearlyLoad(yd);
+    folded = yd["foldedUpTo"] | 0;
+    for (JsonObject y : yd["years"].as<JsonArray>()) {
+      uint32_t yk = y["yearKey"] | 0;
+      if (yk == 0) continue;
+      addTotals(yearEntry(years, yk), y);
+    }
+  }
   {
     JsonDocument tmp;
     File in = LittleFS.open("/monthly.json", "r");
@@ -3947,7 +4180,7 @@ void apiYearly() {
       if (!err && tmp["months"].is<JsonArray>()) {
         for (JsonObject src : tmp["months"].as<JsonArray>()) {
           uint32_t mk = src["monthKey"] | 0;
-          if (src.isNull() || mk == 0) continue;
+          if (src.isNull() || mk == 0 || mk <= folded) continue;
           addTotals(yearEntry(years, mk / 100), src);
         }
       }
@@ -3958,7 +4191,8 @@ void apiYearly() {
     JsonDocument live;
     JsonObject lo = live.to<JsonObject>();
     fillMonthlyEntry(lo, todayKey, rt.heatedSec, rt.relayOnSec, rt.tier1Sec, rt.tier2Sec, rt.nightSec,
-                     rt.cycleWh, rt.paidWh, rt.nativeEUR, rt.paidEUR);
+                     rt.cycleWh, rt.paidWh, rt.nativeEUR, rt.paidEUR,
+                     rt.meterOk ? rt.meterCycleWh : 0.0f, meterRefWh());
     addTotals(yearEntry(years, todayKey / 100), lo);
   }
   while (years.size() > YEARLY_HISTORY_MAX) years.remove(0);
@@ -4302,7 +4536,7 @@ load();setInterval(load,10000);
    after the flash has been erased. The import MERGES: an entry already present is never overwritten, and
    the current period (day / month) is only restored if the RAM counter is still empty. */
 static const char *const IMP_U[5] = {"heatedSec", "relayOnSec", "tier1Sec", "tier2Sec", "nightSec"};
-static const char *const IMP_F[6] = {"energyKWh", "nativeEUR", "paidKWh", "paidEUR", "savedKWh", "savedEUR"};
+static const char *const IMP_F[8] = {"energyKWh", "nativeEUR", "paidKWh", "paidEUR", "savedKWh", "savedEUR", "meterKWh", "meterRefKWh"};
 
 // cycleId = year*1000 + day of year (0-365); monthKey = year*100 + month (1-12)
 static bool impKeyOk(uint32_t k, bool monthly) {
@@ -4320,7 +4554,7 @@ static bool impReadRow(ImpRow &r, JsonVariantConst o, const char *keyName, bool 
     if (strict && (v < 0 || v > 3000000L)) return false;
     r.u[i] = v < 0 ? 0 : (uint32_t)v;
   }
-  for (int i = 0; i < 6; ++i) {
+  for (int i = 0; i < 8; ++i) {
     float v = (float)(o[IMP_F[i]] | 0.0f);
     if (!std::isfinite(v)) v = 0.0f;
     if (strict && fabsf(v) > 1.0e6f) return false;
@@ -4431,6 +4665,19 @@ static void apiImportRows(bool monthly) {
 
   if (fileAdded > 0) {
     std::sort(rows.begin(), rows.end(), [](const ImpRow &a, const ImpRow &b) { return a.key < b.key; });
+    if (monthly && rows.size() > maxN) {
+      // Months leaving the window are folded into /yearly.json (as for a normal save), not lost.
+      size_t nOut = rows.size() - maxN;
+      JsonDocument tmpDoc;
+      JsonArray ta = tmpDoc.to<JsonArray>();
+      for (size_t k = 0; k < nOut; ++k) {
+        JsonObject o = ta.add<JsonObject>();
+        o["monthKey"] = rows[k].key;
+        for (int i = 0; i < 5; ++i) o[IMP_U[i]] = rows[k].u[i];
+        for (int i = 0; i < 8; ++i) o[IMP_F[i]] = rows[k].f[i];
+      }
+      yearlyFoldOldest(ta, nOut);
+    }
     while (rows.size() > maxN) rows.erase(rows.begin());
 
     JsonDocument out;
@@ -4439,7 +4686,7 @@ static void apiImportRows(bool monthly) {
       JsonObject o = arr.add<JsonObject>();
       o[keyName] = r.key;
       for (int i = 0; i < 5; ++i) o[IMP_U[i]] = r.u[i];
-      for (int i = 0; i < 6; ++i) o[IMP_F[i]] = r.f[i];
+      for (int i = 0; i < 8; ++i) o[IMP_F[i]] = r.f[i];
       if (!monthly) o["mode"] = r.mode;
     }
     if (!writeJsonAtomic(path, out)) {
@@ -5442,7 +5689,9 @@ static void controlPass() {
     if (rawDt != dt) {
       Serial.printf("[Quota] dt limited: raw=%lus, used=%lus\n", (unsigned long)rawDt, (unsigned long)dt);
     }
-    rt.lastTick = now;
+    // Advance by whole dt seconds (not to "now"): the extra milliseconds are carried over to the next tick,
+    // otherwise every tick lost ~0.1 s of energy on average. After a gap (dt capped), restart from "now".
+    if (rawDt == dt) rt.lastTick += dt * 1000UL; else rt.lastTick = now;
     sample();
     tick(dt);
     // Weather: only if this pass has not already been long (margin with the stall detector).
