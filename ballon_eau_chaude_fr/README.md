@@ -115,6 +115,7 @@ Aucune dépendance à Home Assistant ou à un cloud pour le fonctionnement de ba
 > Lisez d'abord l'avertissement de sécurité en haut de cette page. Faites la partie basse tension (flashage, Wi-Fi, interface web) avec le relais **déconnecté du secteur**, et faites réaliser ou vérifier le câblage 230 V par un électricien qualifié.
 
 1. Flasher `esp32-ballon-ecojoko.ino` (ou `EN_esp32_ballon_ecojoko.ino`) sur l'ESP32 principal, avec le contenu de `data/` en LittleFS.
+   Dans l'IDE Arduino, choisir d'abord **Outils > Partition Scheme > No OTA (2MB APP/2MB SPIFFS)** : le firmware (environ 1,36 Mo) ne tient pas dans le schéma par défaut. Changer de schéma peut effacer les réglages et l'historique : exportez-les avant.
 2. Flasher `watchdog_c3.ino` sur l'ESP32-C3.
 3. Se connecter au point d'accès Wi-Fi émis par l'ESP32 et y renseigner les identifiants du Wi-Fi de la maison.
 4. Dans l'interface web : renseigner les identifiants Ecojoko, l'IP du relais, les tarifs et les horaires HC/HP.

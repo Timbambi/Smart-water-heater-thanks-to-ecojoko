@@ -115,6 +115,7 @@ No dependency on Home Assistant or any cloud for basic operation: the ESP32 talk
 > Read the safety warning at the top of this page first. Do the low-voltage part (flashing, Wi-Fi, web interface) with the relay **disconnected from mains**, and have the 230 V wiring done or checked by a qualified electrician.
 
 1. Flash `esp32-ballon-ecojoko.ino` (or `EN_esp32_ballon_ecojoko.ino`) on the main ESP32, with the contents of `data/` in LittleFS.
+   In Arduino IDE, first select **Tools > Partition Scheme > No OTA (2MB APP/2MB SPIFFS)**: the firmware (about 1.36 MB) does not fit the default scheme. Changing the scheme can erase the settings and history, so export them first.
 2. Flash `watchdog_c3.ino` on the ESP32-C3.
 3. Connect to the Wi-Fi access point broadcast by the ESP32 and enter your home Wi-Fi credentials.
 4. In the web interface: enter the Ecojoko credentials, the relay IP, the tariffs and the off-peak/peak schedules.
