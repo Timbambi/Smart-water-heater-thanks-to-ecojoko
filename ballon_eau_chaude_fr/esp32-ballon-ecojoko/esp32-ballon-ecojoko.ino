@@ -19,7 +19,7 @@
 
 // Version du programme : a incrementer a la main a chaque modification (format AAAA.MM.JJ-n, comparable en texte).
 // FW_BUILD change tout seul a chaque compilation : si l'heure affichee dans Systeme n'a pas bouge, le flash n'est pas passe.
-static const char FW_VERSION[] = "2026.12.23-1";
+static const char FW_VERSION[] = "2026.12.24-1";
 static const char FW_BUILD[]   = __DATE__ " " __TIME__;
 constexpr uint32_t CONTROL_PERIOD_MS = 5000; // Fréquence de la boucle de contrôle (5s)
 constexpr uint32_t MIN_OFF_TO_ON_MS = 60000; // 1 min mini entre un OFF et le ON suivant
@@ -46,6 +46,18 @@ static const char OPENMETEO_ROOT_CA[] = ""; // TODO: coller le certificat racine
 constexpr int      ECO_BEGIN_FAILED = -100; // Code interne : https.begin() a echoue (distinct des codes HTTPClient, de -1 a -11)
 constexpr uint32_t SHELLY_CONFIRM_DELAY_MS = 2000;
 constexpr uint8_t  SHELLY_MAX_ATTEMPTS = 3;
+// Minuterie de securite : chaque ordre d'allumage porte « toggle_after », decompte DANS le Shelly. Si l'ESP32 meurt ou perd le
+// reseau, le relais s'ouvre tout seul. L'ordre est renouvele tant que la chauffe est voulue.
+constexpr uint32_t SHELLY_TIMER_SEC       = 900;  // hors plage connue (solaire, bouton manuel)
+constexpr uint32_t SHELLY_TIMER_MARGIN_SEC = 600; // marge apres la fin d'une plage connue (HC, minuterie) : une panne reseau la nuit ne prive pas d'eau chaude
+constexpr uint32_t SHELLY_RENEW_MS        = 300000UL;
+constexpr uint8_t  SHELLY_NO_TIMER_MAX    = 3;    // apres 3 allumages sans minuterie visible : on ne la renouvelle plus (signale au journal)
+constexpr uint32_t MONITOR_WAIT_MAX_MS    = (SHELLY_TIMER_SEC + 60UL) * 1000UL; // passage en « sans Shelly » : attente maxi d'un arret confirme
+// Chauffe solaire : marge a l'allumage, delai a l'arret et duree mini, pour ne pas user le relais au passage des nuages.
+constexpr float    SOLAR_ON_MARGIN_W   = 200.0f;
+constexpr uint32_t SOLAR_OFF_DELAY_MS  = 120000UL;
+constexpr uint32_t SOLAR_MIN_ON_MS     = 300000UL;
+constexpr uint32_t ECO_CHAIN_MAX_MS    = 6000; // connexion + lecture Ecojoko dans le meme passage seulement si la connexion a ete rapide
 constexpr uint32_t MAX_TICK_DT_SEC = 30; // Do not charge a long Wi-Fi/HTTP stall as heating time.
 constexpr uint32_t WIFI_CHECK_PERIOD_MS = 10000;
 constexpr uint32_t WIFI_RECONNECT_AFTER_MS = 20000;
@@ -55,7 +67,7 @@ constexpr uint32_t ERROR_CLEAR_DELAY_MS = 30000;
 constexpr uint16_t MONTHLY_HISTORY_MAX = 36; // 3 ans de detail mensuel (~250 octets/entree, ~9 Ko) ; au-dela, un mois sorti est replie dans /yearly.json
 constexpr uint8_t  YEARLY_HISTORY_MAX = 10;  // 10 ans de recap annuel : /yearly.json (mois replies) + mois encore presents dans /monthly.json
 // Garde-fou memoire LittleFS : sous ce seuil libre, l'historique est purge (le plus ancien d'abord).
-// Jamais touches : /config.json, /index.html, /eco_gateway.json, /boot_log.txt, /sos_log.json.
+// Jamais touches : /config.json, /config.bak, /index.html, /eco_gateway.json, /boot_log.txt, /sos_log.json.
 constexpr size_t   STORAGE_MIN_FREE_BYTES = 32768;
 constexpr uint32_t STORAGE_PURGE_RETRY_MS = 600000UL; // si la purge n'a pas suffi, on ne reessaie pas avant 10 min
 constexpr uint8_t  PURGE_KEEP_DAYS   = 7;
@@ -114,6 +126,7 @@ constexpr uint16_t HEAT_SEG_MAX        = 120;     // segments gardes (~14 jours)
 constexpr uint32_t HEAT_SEG_GAP_SEC    = 900;     // une pause plus courte (thermostat) ne coupe pas le segment
 constexpr uint32_t HEAT_SAVE_MIN_MS    = 600000UL; // ecriture de /heat.json au plus toutes les 10 min (et a chaque fin de cycle)
 constexpr uint32_t HISTORY_SAVE_PERIOD_MS = 600000UL; // ecriture de /history.json au plus toutes les 10 min (avant : 60 s) ; sauvegardes forcees conservees : fin de cycle, checkpoint, import, redemarrage auto Ecojoko
+constexpr uint32_t HISTORY_RETRY_MS = 60000UL; // nouvel essai apres une lecture ou une ecriture ratee de /history.json
 // Intervalles « relais allume » (etat CONFIRME par le Shelly), affiches sous la frise du journal : un par allumage, 8 octets chacun en RAM.
 constexpr uint16_t RELAY_IV_MAX        = 160;     // ~14 jours ; stockes dans /heat.json avec les segments
 // Temperature interne du Shelly (diagnostic de surchauffe) : un point toutes les 5 min sur 48 h, en RAM (4 octets par point).
@@ -122,6 +135,12 @@ constexpr uint32_t STEMP_STEP_SEC = 300;
 constexpr uint8_t  HR_HC = 0, HR_SOLAR = 1, HR_FORCE = 2; // raisons : heures creuses / soleil rentable / rattrapage du plan
 
 enum ErrorSource : uint8_t { ERROR_NONE, ERROR_SHELLY, ERROR_ECOJOKO, ERROR_STORAGE, ERROR_THERMAL };
+constexpr uint8_t ERROR_SOURCES = 5;
+
+// Resultat de readJsonFile(). RETRY = le fichier existe mais n'a pas pu etre lu cette fois (memoire, ouverture) :
+// il ne faut SURTOUT PAS le reecrire. CORRUPT = contenu illisible, mis de cote dans <fichier>.bad.
+enum JsonRead : uint8_t { JSON_OK, JSON_MISSING, JSON_RETRY, JSON_CORRUPT };
+struct SolarGate { bool on = false; uint32_t onMs = 0, badMs = 0; }; // voir solarGate()
 
 /* Types utilises dans des signatures de fonctions : declares ICI, avant toute fonction, car Arduino genere
    automatiquement des prototypes en haut du fichier, avant les definitions de types plus bas. */
@@ -274,7 +293,7 @@ struct Config {
   float    hc               = 0.1696f;
   float    quotaH           = 4.0f;
   uint8_t  smoothingMin     = 3;
-  uint16_t ecoGraceSec      = 15;
+  uint16_t ecoGraceSec      = 60;       // 15 s ne couvrait que 2 ou 3 lectures ratees : la chauffe solaire s'arretait pour rien
   int8_t   wdHbPin          = 13; // C3 : broche "battement de coeur" (-1 = desactive)
   int8_t   wdErrPin         = 14; // C3 : broche "alarme" (-1 = desactive)
   uint16_t wdProblemMin     = 60; // minutes de probleme tolerees avant d'alerter (Shelly injoignable, commandes KO, horloge)
@@ -286,7 +305,7 @@ struct Config {
   String   antMode          = "shadow"; // off = full classique | shadow = calcule sans agir | on = pilote les HC | auto = bascule seule shadow <-> on (section 6a-bis)
   bool     antShade         = false;    // applique le facteur d'ombrage appris a la decision (false = appris et affiche seulement)
   uint16_t tankLiters       = 200;      // volume du ballon (sert a estimer la capacite si tankKWh = 0)
-  float    tankKWh          = 0.0f;     // capacite utile en kWh (energie "froid -> plein") ; 0 = estimee : litres x 52,3 Wh
+  float    tankKWh          = 0.0f;     // capacite utile en kWh (energie "froid -> plein") ; 0 = estimee : litres x 58,15 Wh
   uint8_t  reservePct       = 40;       // reserve d'eau chaude a garder avant le premier soleil utile (% capacite)
   uint16_t deadlineMin      = 18 * 60 + 30; // controle avant la soiree : reserve + soiree a tenir (le ballon n'a pas a etre plein)
   float    lat              = 50.40f;   // coordonnees pour la meteo (approximatives, modifiables dans /ant)
@@ -319,6 +338,9 @@ struct Runtime {
   uint32_t thermHoldStartMs = 0, thermHoldCount = 0;   // debut de la pause en cours (rearme tant qu'il fait trop chaud) / declenchements depuis le demarrage
   bool  ecoConnected   = false, shellyConnected = false; 
   uint32_t manualSetMs = 0;
+  bool     monitorPending = false;   // passage en « sans Shelly » demande : attend l'arret confirme du relais
+  uint32_t monitorPendingMs = 0;
+  uint32_t shellyTimerEnd = 0;       // epoch de fin de la minuterie du Shelly (0 = aucune)
   uint32_t cycleId              = 0, heatedSec      = 0, tier1Sec     = 0;
   uint32_t tier2Sec             = 0, nightSec       = 0, relayOnSec   = 0;
   uint32_t monthKey             = 0, monthHeatedSec = 0, monthTier1Sec = 0;
@@ -343,11 +365,10 @@ struct Runtime {
   uint32_t lastShellyPollMs     = 0, lastShellyCmdMs = 0, lastEcoPollMs = 0;
   uint32_t lastShellySuccessMs  = 0, lastEcoSuccessMs = 0;
   uint32_t errorResolvedMs      = 0, errorDayKey = 0, errorCountToday = 0;
-  uint32_t errorRepeatCount     = 0; // occurrences du meme episode d'erreur (meme errorKey) depuis la 1ere
   uint8_t  shellyFailCount      = 0, ecoFailCount = 0;
   uint32_t shellyLastMs         = 0, shellyMaxMs = 0, shellyRetryRecovered = 0; // latence GET Shelly (ms) et -11 recuperes par retry
   ErrorSource errorSource       = ERROR_NONE;
-  String state    = "INIT", error     = "", errorKey = "", ecoCookie = "";
+  String state    = "INIT", error     = "", ecoCookie = "";
   String gatewayId = "", powerMeterId = ""; 
 } rt;
 
@@ -361,6 +382,10 @@ struct ErrorLogEntry {
 ErrorLogEntry errorLog[ERROR_LOG_CAPACITY];
 uint8_t errorLogHead  = 0; // prochain emplacement a ecrire
 uint8_t errorLogCount = 0; // nombre d'entrees valides (jusqu'a ERROR_LOG_CAPACITY)
+static uint32_t errorLogSeq = 0; // total d'entrees ecrites depuis le demarrage (retrouve la ligne d'un episode dans l'anneau)
+// Episode en cours, UN PAR SOURCE : si Shelly et Ecojoko echouent en alternance, chacun garde sa ligne (avec compteur).
+struct ErrorEpisode { bool active = false; String key; uint32_t seq = 0, count = 0; };
+static ErrorEpisode errorEpisodes[ERROR_SOURCES];
 
 static const char* errorSourceName(ErrorSource s) {
   switch (s) {
@@ -381,20 +406,21 @@ static void pushErrorLog(const String &message, ErrorSource source) {
   e.message[sizeof(e.message) - 1] = 0;
   errorLogHead = (errorLogHead + 1) % ERROR_LOG_CAPACITY;
   if (errorLogCount < ERROR_LOG_CAPACITY) errorLogCount++;
+  errorLogSeq++;
 }
 
-// Reecrit en place la DERNIERE entree du journal (celle juste avant errorLogHead), sans avancer le ring :
-// utilise quand reportError() voit une repetition du meme episode (meme cle de deduplication), pour
-// rafraichir le message/l'heure de cet episode au lieu d'empiler une ligne par tentative.
-static void updateLastErrorLog(const String &message, ErrorSource source) {
-  if (errorLogCount == 0) { pushErrorLog(message, source); return; } // ne devrait pas arriver ici, filet de securite
-  uint8_t lastIdx = (errorLogHead + ERROR_LOG_CAPACITY - 1) % ERROR_LOG_CAPACITY;
-  ErrorLogEntry &e = errorLog[lastIdx];
+// Reecrit en place la ligne d'un episode deja journalise (seq = errorLogSeq juste apres son ecriture), sans avancer
+// l'anneau : une repetition du meme episode met a jour le message et l'heure au lieu d'empiler une ligne par tentative.
+// Retourne false si la ligne est deja sortie de l'anneau.
+static bool updateErrorLog(uint32_t seq, const String &message) {
+  uint32_t age = errorLogSeq - seq; // 0 = derniere ligne ecrite
+  if (age >= errorLogCount) return false;
+  ErrorLogEntry &e = errorLog[(errorLogHead + 2U * ERROR_LOG_CAPACITY - 1U - age) % ERROR_LOG_CAPACITY];
   time_t epoch = time(nullptr);
   e.epoch  = (epoch < 946684800) ? 0 : (uint32_t)epoch; // heure de la derniere occurrence
-  e.source = source;
   strncpy(e.message, message.c_str(), sizeof(e.message) - 1);
   e.message[sizeof(e.message) - 1] = 0;
+  return true;
 }
 
 Config cfg;
@@ -416,8 +442,18 @@ static void diagWebTag(const char *uri) {
 
 // Remplace server.on(uri, methode, handler) : meme comportement, plus l'instrumentation.
 static void webRoute(const char *uri, HTTPMethod method, std::function<void()> fn) {
-  server.on(uri, method, [uri, fn]() {
+  server.on(uri, method, [uri, method, fn]() {
     diagWebTag(uri);
+    // Un site ouvert dans le navigateur ne doit pas pouvoir envoyer un ordre au ballon : le navigateur joint toujours l'origine
+    // de la page a un POST vers un autre site. Pas d'en-tete Origin (curl, domotique) : accepte comme avant.
+    if (method == HTTP_POST) {
+      String origin = server.header("Origin");
+      int sep = origin.indexOf("://");
+      if (origin.length() && (sep < 0 || !origin.substring(sep + 3).equalsIgnoreCase(server.hostHeader()))) {
+        server.send(403, "text/plain", "Commande refusee : elle ne vient pas de la page du ballon");
+        return;
+      }
+    }
     // Etat partage (cfg/rt/historiques/LittleFS) avec controlTask() : voir le commentaire pres de ioMutex.
     if (xSemaphoreTake(ioMutex, IO_MUTEX_WEB_WAIT_TICKS) == pdTRUE) {
       fn();
@@ -621,19 +657,17 @@ static void refreshDailyErrorCount() {
 // affiche (rt.error, /api/status) reste toujours a jour avec le dernier texte recu.
 static void reportError(const String &dedupKey, const String &message, ErrorSource source) {
   refreshDailyErrorCount();
-  bool sameEpisode = (rt.errorKey == dedupKey && rt.errorSource == source && rt.errorResolvedMs == 0);
-  if (sameEpisode) {
-    rt.errorRepeatCount++;
-    String shown = message + (rt.errorRepeatCount > 1 ? " (x" + String(rt.errorRepeatCount) + ")" : "");
-    updateLastErrorLog(shown, source);
-    rt.error = shown;
+  ErrorEpisode &ep = errorEpisodes[source < ERROR_SOURCES ? source : 0];
+  if (ep.active && ep.key == dedupKey) {
+    ep.count++;
+    rt.error = message + " (x" + String(ep.count) + ")";
+    if (!updateErrorLog(ep.seq, rt.error)) { pushErrorLog(rt.error, source); ep.seq = errorLogSeq; }
   } else {
-    rt.errorRepeatCount = 1;
     ++rt.errorCountToday;
     pushErrorLog(message, source);
+    ep.active = true; ep.key = dedupKey; ep.count = 1; ep.seq = errorLogSeq;
     rt.error = message;
   }
-  rt.errorKey = dedupKey;
   rt.errorSource = source;
   rt.errorResolvedMs = 0;
 }
@@ -643,14 +677,13 @@ static void reportError(const String &message, ErrorSource source) {
 }
 
 static void markErrorResolved(ErrorSource source) {
+  if (source < ERROR_SOURCES) errorEpisodes[source].active = false;
   if (rt.error.length() && rt.errorSource == source && rt.errorResolvedMs == 0) rt.errorResolvedMs = millis();
 }
 
 static void clearResolvedError() {
   if (rt.errorResolvedMs != 0 && (uint32_t)(millis() - rt.errorResolvedMs) >= ERROR_CLEAR_DELAY_MS) {
     rt.error = "";
-    rt.errorKey = "";
-    rt.errorRepeatCount = 0;
     rt.errorSource = ERROR_NONE;
     rt.errorResolvedMs = 0;
   }
@@ -719,6 +752,22 @@ static bool inHC(uint16_t m) {
          : (m >= cfg.hcStart || m < cfg.hcEnd);
 }
 
+// Jour de cycle suivant (annee*1000 + jour de l'annee) ; gere le passage d'annee.
+static uint32_t cycleNext(uint32_t cid) {
+  uint32_t y = cid / 1000UL, d = cid % 1000UL + 1UL;
+  bool leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+  return d >= (leap ? 366UL : 365UL) ? (y + 1UL) * 1000UL : y * 1000UL + d;
+}
+
+// L'horloge donne le cycle "now" alors que le cycle ouvert est "open". true = on garde le cycle ouvert.
+// Cas "un jour en arriere" : la fin des HC vient d'etre reculee dans les reglages. Le jour ouvert continue jusqu'a la
+// nouvelle fin des HC ; sans cela la veille etait rouverte et les deux jours comptes deux fois dans le mois.
+static bool cycleKeepOpen(uint32_t now, uint32_t open) {
+  return now == open || (open != 0 && cycleNext(now) == open);
+}
+
+static uint32_t lastCycleSane(uint32_t last); // definie avec le recap mensuel (section 5)
+
 static uint32_t cycleForNow() {
   tm local;
   if (!localNow(local)) return 0;
@@ -730,31 +779,24 @@ static uint32_t cycleForNow() {
   return (uint32_t)(local.tm_year + 1900) * 1000UL + (uint32_t)local.tm_yday;
 }
 
-// Calendar month (YYYYMM) of the cycle that has just ended: at the moment the
-// rollover fires, "now" is just past hcEnd, i.e. already in the new cycle's
-// calendar day, so the closing cycle's date is "yesterday".
-static uint32_t monthKeyForClosingCycle() {
-  tm local;
-  if (!localNow(local)) return 0;
-  local.tm_mday -= 1;
-  mktime(&local);
-  return (uint32_t)(local.tm_year + 1900) * 100UL + (uint32_t)(local.tm_mon + 1);
-}
-
-// Calendar month (YYYYMM) of today, used to merge today's in-progress cycle
-// into the current month's totals for display without persisting it early.
+// Calendar month (YYYYMM) of today.
 static uint32_t monthKeyForToday() {
   tm local;
   if (!localNow(local)) return 0;
   return (uint32_t)(local.tm_year + 1900) * 100UL + (uint32_t)(local.tm_mon + 1);
 }
 
+// Secondes jusqu'a la prochaine occurrence de la minute du jour "end" (secondes de l'horloge comprises).
+static uint32_t secondsUntilMinute(uint16_t end) {
+  tm local;
+  if (!localNow(local)) return 0;
+  uint32_t s = (uint32_t)local.tm_hour * 3600UL + (uint32_t)local.tm_min * 60UL + (uint32_t)min(local.tm_sec, 59);
+  uint32_t e = (uint32_t)end * 60UL;
+  return e > s ? e - s : 86400UL - s + e;
+}
+
 static uint32_t secondsUntilHcEnd(uint16_t minute) {
-  if (!inHC(minute)) return 0;
-  uint16_t remainingMin = cfg.hcEnd >= minute
-                            ? cfg.hcEnd - minute
-                            : (uint16_t)(1440U - minute + cfg.hcEnd);
-  return (uint32_t)remainingMin * 60UL;
+  return inHC(minute) ? secondsUntilMinute(cfg.hcEnd) : 0;
 }
 
 static bool inTimeWindow(uint16_t now, uint16_t start, uint16_t end) {
@@ -792,9 +834,10 @@ static void sanitizeConfig() {
   if (!(cfg.hp > 0.0f && cfg.hp <= 5.0f)) cfg.hp = 0.2516f;
   if (!(cfg.hc > 0.0f && cfg.hc <= 5.0f)) cfg.hc = 0.1696f;
   if (!(cfg.quotaH >= 0.0f && cfg.quotaH <= 24.0f)) cfg.quotaH = 4.0f;
-  if (cfg.ecoGraceSec > 600) cfg.ecoGraceSec = 15;
+  if (cfg.ecoGraceSec > 600) cfg.ecoGraceSec = 600;
   if (cfg.hcStart > 1439) cfg.hcStart = 23 * 60;
   if (cfg.hcEnd > 1439) cfg.hcEnd = 7 * 60;
+  if (cfg.hcStart == cfg.hcEnd) { cfg.hcStart = 23 * 60; cfg.hcEnd = 7 * 60; } // plage vide = HC 24 h/24 : jamais voulu
   if (cfg.manualStart > 1439) cfg.manualStart = 7 * 60;
   if (cfg.manualEnd > 1439) cfg.manualEnd = 10 * 60;
   if (cfg.reservePct > 100) cfg.reservePct = 40;
@@ -834,19 +877,73 @@ static void sanitizeConfig() {
   }
 }
 
+/* ---------- Acces aux fichiers JSON (LittleFS) ----------
+   Deux regles : un fichier present mais illisible n'est JAMAIS reecrit a l'aveugle, et une ecriture incomplete ne
+   remplace JAMAIS un bon fichier. */
+// Lit path dans doc (vide si le resultat n'est pas JSON_OK). Un contenu abime est renomme en <path>.bad (pas efface).
+static JsonRead readJsonFile(const char *path, JsonDocument &doc) {
+  doc.clear();
+  if (!LittleFS.exists(path)) return JSON_MISSING;
+  JsonRead res = JSON_RETRY;
+  for (uint8_t attempt = 0; attempt < 2; ++attempt) { // 2e essai : une erreur passagere ne doit pas condamner le fichier
+    if (attempt) delay(20);
+    File in = LittleFS.open(path, "r");
+    if (!in) { res = JSON_RETRY; continue; }
+    DeserializationError err = deserializeJson(doc, in);
+    in.close();
+    if (!err && doc.is<JsonObject>()) return JSON_OK;
+    res = (err == DeserializationError::NoMemory) ? JSON_RETRY : JSON_CORRUPT;
+    doc.clear();
+  }
+  if (res == JSON_CORRUPT) {
+    String bad = String(path) + ".bad";
+    if (!LittleFS.rename(path, bad)) return JSON_RETRY; // pas mis de cote : on n'y touche pas
+    reportError(String("Fichier abime mis de cote : ") + bad, ERROR_STORAGE);
+  } else {
+    reportError(String("Lecture impossible (nouvel essai plus tard) : ") + path, ERROR_STORAGE);
+  }
+  return res;
+}
+
+// Ecriture atomique : fichier temporaire, controle de la taille reellement ecrite, puis renommage.
+// En cas d'echec l'ancien fichier reste intact (pas d'ecriture directe de secours : elle pouvait le tronquer).
+static bool writeJsonAtomic(const char *path, JsonDocument &doc) {
+  if (doc.overflowed()) return false; // document incomplet (plus de memoire)
+  const size_t expected = measureJson(doc);
+  String tmp = String(path) + ".tmp";
+  File out = LittleFS.open(tmp, "w");
+  if (!out) return false;
+  size_t written = serializeJson(doc, out);
+  out.close();
+  bool ok = expected > 0 && written == expected;
+  if (ok) {
+    File check = LittleFS.open(tmp, "r");
+    ok = check && (size_t)check.size() == expected;
+    if (check) check.close();
+  }
+  if (ok && LittleFS.rename(tmp, path)) {
+    markErrorResolved(ERROR_STORAGE);
+    return true;
+  }
+  LittleFS.remove(tmp);
+  return false;
+}
+
+// true = /config.json existe mais n'a pas pu etre lu a ce demarrage : saveConfig() refuse de l'ecraser avec les valeurs par defaut.
+static bool cfgProtected = false;
+
 bool readConfig() {
   Serial.println("[DEBUG] Lecture du fichier de configuration...");
-  File f = LittleFS.open("/config.json", "r"); 
-  if (!f) {
-    Serial.println("[DEBUG] Aucun fichier config.json trouvé.");
-    return false; 
-  }
-  JsonDocument d; 
-  DeserializationError err = deserializeJson(d, f);
-  f.close();
-  if (err || !d.is<JsonObject>()) {
-    Serial.println("[DEBUG] Erreur de parsing du JSON de config.");
-    return false;
+  JsonDocument d;
+  JsonRead st = readJsonFile("/config.json", d);
+  if (st != JSON_OK) {
+    JsonRead sb = readJsonFile("/config.bak", d); // copie ecrite a chaque sauvegarde
+    if (sb != JSON_OK) {
+      cfgProtected = (st == JSON_RETRY || sb == JSON_RETRY);
+      Serial.printf("[DEBUG] Configuration %s.\n", cfgProtected ? "illisible pour l'instant (fichier conserve)" : "absente");
+      return false;
+    }
+    reportError("Configuration restauree depuis /config.bak", ERROR_STORAGE);
   }
   
   cfg.wifiSsid         = d["wifiSsid"] | "";
@@ -907,7 +1004,11 @@ bool readConfig() {
   return true;
 }
 
-void saveConfig() {
+bool saveConfig() {
+  if (cfgProtected) {
+    reportError("Configuration illisible au demarrage : non ecrasee, redemarrer l'ESP32", ERROR_STORAGE);
+    return false;
+  }
   Serial.println("[DEBUG] Sauvegarde de la configuration...");
   JsonDocument d;
   
@@ -960,12 +1061,13 @@ void saveConfig() {
   d["shellyHoldMin"]    = cfg.shellyHoldMin;
   d["shellyTAlarmC"]    = cfg.shellyTAlarmC;
 
-  File f = LittleFS.open("/config.json", "w"); 
-  if (f) { 
-    serializeJson(d, f); 
-    f.close();
-    Serial.println("[DEBUG] Configuration sauvegardée.");
+  if (!writeJsonAtomic("/config.json", d)) {
+    reportError("Echec d'ecriture /config.json", ERROR_STORAGE);
+    return false;
   }
+  writeJsonAtomic("/config.bak", d); // copie de secours : son echec n'empeche rien
+  Serial.println("[DEBUG] Configuration sauvegardée.");
+  return true;
 }
 
 /* ============================================================
@@ -1009,8 +1111,20 @@ struct ShellyCmd {
   uint32_t sentMs         = 0;     // instant d'envoi du Switch.Set en cours
   int      lastCode       = -1;    // code HTTP du dernier Switch.Set (-1 = non envoye)
   bool     lastPrepared   = true;  // false si h.begin() a echoue
+  bool     lastTimer      = false; // la derniere requete portait la minuterie de securite
+  uint8_t  onNoTimer      = 0;     // allumages confirmes de suite sans minuterie visible dans l'etat du module (non geree ?)
   bool     lastStatusRead = false; // derniere lecture d'etat de confirmation reussie
 } shellyCmd;
+
+// Duree (s) de la minuterie de securite a joindre a un ordre d'allumage.
+static uint32_t shellyTimerSec() {
+  if (cfg.mode == "manual") {
+    if (cfg.manualTimer && inTimeWindow(nowMin(), cfg.manualStart, cfg.manualEnd)) return secondsUntilMinute(cfg.manualEnd) + SHELLY_TIMER_MARGIN_SEC;
+  } else if (localDayKey() != 0 && inHC(nowMin())) {
+    return secondsUntilMinute(cfg.hcEnd) + SHELLY_TIMER_MARGIN_SEC;
+  }
+  return SHELLY_TIMER_SEC;
+}
 
 // Envoie le Switch.Set de la tentative en cours (bloque au plus connect + lecture, ~6,5 s). Ne confirme rien.
 static void shellyCmdSend() {
@@ -1021,7 +1135,11 @@ static void shellyCmdSend() {
   h.setConnectTimeout(SHELLY_CONNECT_TIMEOUT_MS);
   h.setTimeout(SHELLY_READ_TIMEOUT_MS);
   h.setReuse(false); // Connection: close -> libere le slot du Shelly des la reponse
+  // Module compatible qui refuserait « toggle_after » (reponse HTTP d'erreur) : la tentative suivante part sans, l'eau chaude passe d'abord.
+  bool refused = shellyCmd.attempt > 1 && (!shellyCmd.lastTimer || (shellyCmd.lastCode > 0 && shellyCmd.lastCode != 200));
+  shellyCmd.lastTimer = shellyCmd.on && !refused;
   String url = "http://" + cfg.shellyIp + "/rpc/Switch.Set?id=0&on=" + (shellyCmd.on ? "true" : "false");
+  if (shellyCmd.lastTimer) url += "&toggle_after=" + String(shellyTimerSec());
   int code = -1;
   shellyCmd.lastPrepared = h.begin(url);
   if (shellyCmd.lastPrepared) {
@@ -1086,13 +1204,18 @@ static void shellyCmdService(uint32_t now) {
     markErrorResolved(ERROR_SHELLY);
     recordShellyResult(true);
     wdNoteCommand(true);
+    if (on) {
+      if (rt.shellyTimerEnd != 0) shellyCmd.onNoTimer = 0;
+      else if (shellyCmd.onNoTimer < SHELLY_NO_TIMER_MAX && ++shellyCmd.onNoTimer == SHELLY_NO_TIMER_MAX)
+        pushErrorLog("Minuterie de securite non geree par le module (pas d'arret auto)", ERROR_SHELLY);
+    }
     Serial.printf("[Shelly] RESULTAT_FINAL=SUCCES tentative=%u commande=%s confirmee\n", attempt, on ? "ON" : "OFF");
     return;
   }
   if (attempt < SHELLY_MAX_ATTEMPTS) {
-    if (on && rt.thermHold) { // la protection thermique s'est declenchee entre-temps : on ne renvoie surtout pas un ordre d'allumage
+    if (on && (rt.thermHold || rt.monitorPending)) { // arret demande entre-temps : on ne renvoie surtout pas un ordre d'allumage
       shellyCmd.active = false;
-      Serial.println("[Shelly] ordre ON abandonne (protection thermique active)");
+      Serial.println("[Shelly] ordre ON abandonne (arret demande)");
       return;
     }
     Serial.printf("[Shelly] tentative %u RESULTAT=ECHEC -> NOUVELLE_TENTATIVE\n", attempt);
@@ -1111,6 +1234,18 @@ static void shellyCmdService(uint32_t now) {
   recordShellyResult(false);
   wdNoteCommand(false);
   Serial.printf("[Shelly] RESULTAT_FINAL=ECHEC commande=%s non confirmee apres %u tentatives\n", on ? "ON" : "OFF", SHELLY_MAX_ATTEMPTS);
+}
+
+// Renouvelle la minuterie de securite tant que le relais doit rester allume (appele a chaque tick qui veut le relais ON).
+static void shellyKeepOn() {
+  if (shellyCmd.active || !rt.shellyConnected || !rt.shellyOn) return;
+  if (rt.shellyTimerEnd == 0 && shellyCmd.onNoTimer >= SHELLY_NO_TIMER_MAX) return; // module sans minuterie
+  time_t ne = time(nullptr);
+  bool noTimer = rt.shellyTimerEnd == 0; // relais allume sans minuterie (bouton, ancienne version) : a poser sans attendre
+  int32_t left = (ne >= 946684800 && !noTimer) ? (int32_t)(rt.shellyTimerEnd - (uint32_t)ne) : 0;
+  bool ending  = left != 0 && left < 120 && left > -3600; // au-dela : horloge du module non reglee, on garde le rythme normal
+  uint32_t age = millis() - rt.lastShellyCmdMs;
+  if (age >= SHELLY_RENEW_MS || ((noTimer || ending) && age >= 60000UL)) shellySet(true);
 }
 
 // Compteur d'energie du module (Wh). Delta entre deux lectures ajoute a meterCycleWh. Une valeur qui recule (module remis a zero)
@@ -1245,6 +1380,7 @@ static bool readShelly(const char *origin) {
   }
   if (ot && !rt.shellyOvertemp) Serial.println("[Shelly] SURCHAUFFE interne signalee par le Shelly (overtemp)");
   rt.shellyOvertemp = ot;
+  rt.shellyTimerEnd = (uint32_t)(d["timer_started_at"] | 0.0) + (uint32_t)(d["timer_duration"] | 0.0);
   if (ot) { time_t nowT = time(nullptr); if (nowT >= 946684800) rt.shellyOtEpoch = (uint32_t)nowT; }
   stempFeed(rt.shellyT, rt.shellyW);
   Serial.printf("[Shelly] lecture origine=%s ETAPE=ETAT_DECODE output=%s apower=%.1fW tC=%.1f\n",
@@ -1388,19 +1524,7 @@ static void saveEcoGatewayCache() {
   JsonDocument doc;
   doc["gatewayId"] = rt.gatewayId;
   doc["powerMeterId"] = rt.powerMeterId;
-
-  File out = LittleFS.open("/eco_gateway.tmp", "w");
-  if (!out) {
-    reportError("Impossible d'ecrire /eco_gateway.json", ERROR_STORAGE);
-    return;
-  }
-
-  size_t written = serializeJson(doc, out);
-  out.close();
-  if (!written || !LittleFS.rename("/eco_gateway.tmp", "/eco_gateway.json")) {
-    LittleFS.remove("/eco_gateway.tmp");
-    reportError("Echec d'ecriture /eco_gateway.json", ERROR_STORAGE);
-  }
+  if (!writeJsonAtomic("/eco_gateway.json", doc)) reportError("Echec d'ecriture /eco_gateway.json", ERROR_STORAGE);
 }
 
 static void restoreEcoGatewayCache() {
@@ -1515,13 +1639,17 @@ static bool readEcojoko(float& watts) {
   watts = NAN;
   // Login / decouverte : on rend la main (pas de valeur ce tick) mais seul un VRAI echec compte dans ecoFailCount,
   // sinon chaque reauthentification reussie gonflait le compteur (backoff, AP de diagnostic, redemarrage auto).
+  // Si l'etape a ete rapide, on enchaine dans le meme passage : une session expiree ne coute plus trois lectures.
+  static bool freshLogin = false; // connexion faite depuis la derniere lecture reussie
+  const uint32_t t0 = millis();
   if (!rt.ecoCookie.length()) { 
-    if (!ecoLogin()) recordEcoResult(false);
-    return false;
+    if (!ecoLogin()) { recordEcoResult(false); return false; }
+    freshLogin = true;
+    if ((uint32_t)(millis() - t0) > ECO_CHAIN_MAX_MS) return false;
   }
-  if (!rt.gatewayId.length()) { 
-    if (!ecoDiscover()) recordEcoResult(false);
-    return false;
+  if (!rt.gatewayId.length() || !rt.powerMeterId.length()) { 
+    if (!ecoDiscover()) { recordEcoResult(false); return false; }
+    if ((uint32_t)(millis() - t0) > ECO_CHAIN_MAX_MS) return false;
   }
 
   HTTPClient &https = ecoHttpClient();
@@ -1537,9 +1665,11 @@ static bool readEcojoko(float& watts) {
   }
 
   if (httpResponseCode == 401 || httpResponseCode == 403) {
-     rt.ecoCookie = ""; rt.gatewayId = ""; rt.powerMeterId = "";
+     rt.ecoCookie = "";
+     // Le boitier connu est garde (une session expiree ne le change pas), sauf si une connexion toute neuve est refusee aussi.
+     if (freshLogin) { rt.gatewayId = ""; rt.powerMeterId = ""; }
      reportError("Session expiree ou refusee sur realtime_conso (Ecojoko)", ERROR_ECOJOKO);
-     Serial.printf("[Ecojoko] echec realtime_conso: session refusee (HTTP %d), reset cookie/gateway\n", httpResponseCode);
+     Serial.printf("[Ecojoko] echec realtime_conso: session refusee (HTTP %d), nouvelle connexion\n", httpResponseCode);
      ecoTlsEnd(false); recordEcoResult(false); return false;
   }
 
@@ -1572,7 +1702,7 @@ static bool readEcojoko(float& watts) {
   bool success = !isnan(watts);
   ecoTlsEnd(success);
   recordEcoResult(success);
-  if (success) markErrorResolved(ERROR_ECOJOKO);
+  if (success) { markErrorResolved(ERROR_ECOJOKO); freshLogin = false; }
   return success;
 }
 
@@ -1662,32 +1792,10 @@ static size_t fsFreeBytes() {
   return total > used ? total - used : 0;
 }
 
-// Ecriture JSON atomique (tmp + rename). Si le tmp ne tient pas (memoire quasi pleine),
-// repli sur une ecriture directe : le document est deja entier en RAM.
-static bool writeJsonAtomic(const char *path, JsonDocument &doc) {
-  String tmp = String(path) + ".tmp";
-  File out = LittleFS.open(tmp, "w");
-  if (out) {
-    size_t written = serializeJson(doc, out);
-    out.close();
-    if (written && LittleFS.rename(tmp, path)) return true;
-    LittleFS.remove(tmp);
-  }
-  File direct = LittleFS.open(path, "w");
-  if (!direct) return false;
-  size_t written = serializeJson(doc, direct);
-  direct.close();
-  return written > 0;
-}
-
 // Supprime les n plus anciennes entrees de doc[key] pour n'en garder que keepNewest.
 static bool trimJsonArrayFile(const char *path, const char *key, size_t keepNewest) {
-  File in = LittleFS.open(path, "r");
-  if (!in) return false;
   JsonDocument doc;
-  DeserializationError err = deserializeJson(doc, in);
-  in.close();
-  if (err || !doc[key].is<JsonArray>()) return false;
+  if (readJsonFile(path, doc) != JSON_OK || !doc[key].is<JsonArray>()) return false;
   JsonArray arr = doc[key].as<JsonArray>();
   if (arr.size() <= keepNewest) return false;
   while (arr.size() > keepNewest) arr.remove(0);
@@ -1695,14 +1803,14 @@ static bool trimJsonArrayFile(const char *path, const char *key, size_t keepNewe
 }
 
 static void removeStaleTmpFiles() {
-  String names[6];
+  String names[12];
   uint8_t n = 0;
   File root = LittleFS.open("/");
   if (!root) return;
-  for (File f = root.openNextFile(); f && n < 6; f = root.openNextFile()) {
+  for (File f = root.openNextFile(); f && n < 12; f = root.openNextFile()) {
     String nm = f.name();
     if (!nm.startsWith("/")) nm = "/" + nm;
-    if (nm.endsWith(".tmp")) names[n++] = nm;
+    if (nm.endsWith(".tmp") || nm.endsWith(".bad")) names[n++] = nm; // memoire basse : les fichiers abimes mis de cote partent aussi
   }
   root.close();
   for (uint8_t i = 0; i < n; i++) LittleFS.remove(names[i]);
@@ -1729,15 +1837,14 @@ static JsonObject yearEntry(JsonArray years, uint32_t yearKey) {
    - years : totaux des mois SORTIS de /monthly.json (plus vieux que MONTHLY_HISTORY_MAX), ranges par annee.
    - foldedUpTo : dernier mois replie ; un mois <= foldedUpTo n'est plus jamais ajoute deux fois (ni au repli, ni a l'affichage annuel),
      meme si l'ESP32 s'est arrete entre l'ecriture de ce fichier et celle de /monthly.json.
-   - lastCycle : dernier jour (cycle) deja ajoute au recap mensuel ; sert a rattraper un jour manque apres un redemarrage. */
-static void yearlyLoad(JsonDocument &d) {
-  File in = LittleFS.open("/yearly.json", "r");
-  if (in) {
-    DeserializationError e = deserializeJson(d, in);
-    in.close();
-    if (e) d.clear();
-  }
+   - lastCycle : ancien emplacement du dernier jour (cycle) ajoute au recap mensuel. Il est maintenant ecrit dans /monthly.json, en meme
+     temps que les totaux (une coupure entre les deux ecritures ne peut plus faire compter un jour deux fois) ; encore tenu a jour ici
+     pour la premiere mise a jour et un eventuel retour a l'ancienne version. */
+// false = fichier present mais illisible pour l'instant : l'appelant ne doit pas le reecrire.
+static bool yearlyLoad(JsonDocument &d) {
+  JsonRead st = readJsonFile("/yearly.json", d);
   if (!d["years"].is<JsonArray>()) d["years"].to<JsonArray>();
+  return st != JSON_RETRY;
 }
 
 static bool yearlySave(JsonDocument &d) {
@@ -1751,7 +1858,7 @@ static bool yearlySave(JsonDocument &d) {
 static bool yearlyFoldOldest(JsonArray months, size_t n) {
   if (n == 0 || months.size() < n) return true;
   JsonDocument y;
-  yearlyLoad(y);
+  if (!yearlyLoad(y)) return false;
   uint32_t folded = y["foldedUpTo"] | 0;
   JsonArray ys = y["years"].as<JsonArray>();
   size_t i = 0;
@@ -1771,12 +1878,8 @@ static bool yearlyFoldOldest(JsonArray months, size_t n) {
 
 // Garde les keepNewest mois les plus recents de /monthly.json ; les autres sont d'abord replies dans /yearly.json.
 static bool trimMonthlyFold(size_t keepNewest) {
-  File in = LittleFS.open("/monthly.json", "r");
-  if (!in) return false;
   JsonDocument doc;
-  DeserializationError err = deserializeJson(doc, in);
-  in.close();
-  if (err || !doc["months"].is<JsonArray>()) return false;
+  if (readJsonFile("/monthly.json", doc) != JSON_OK || !doc["months"].is<JsonArray>()) return false;
   JsonArray arr = doc["months"].as<JsonArray>();
   if (arr.size() <= keepNewest) return false;
   if (!yearlyFoldOldest(arr, arr.size() - keepNewest)) return false;
@@ -1786,8 +1889,7 @@ static bool trimMonthlyFold(size_t keepNewest) {
 
 static void yearlyMarkCycle(uint32_t cid) {
   JsonDocument y;
-  yearlyLoad(y);
-  if ((uint32_t)(y["lastCycle"] | 0) >= cid) return;
+  if (!yearlyLoad(y) || lastCycleSane(y["lastCycle"] | 0) >= cid) return;
   y["lastCycle"] = cid;
   yearlySave(y);
 }
@@ -1876,16 +1978,17 @@ static bool histChanged() {
          strncmp(histSnap.mode, cfg.mode.c_str(), sizeof(histSnap.mode) - 1) != 0;
 }
 
-static void saveHistory() {
+static bool saveHistory() {
   purgeHistoryIfLow(); // garde-fou memoire : purge l'historique avant d'ecrire si l'espace libre est bas
   JsonDocument doc;
   JsonArray days = doc["days"].to<JsonArray>();
-  File in = LittleFS.open("/history.json", "r");
-  if (in) {
+  {
     JsonDocument tmp;
-    DeserializationError err = deserializeJson(tmp, in);
-    in.close();
-    if (!err && tmp.is<JsonObject>() && tmp["days"].is<JsonArray>()) {
+    if (readJsonFile("/history.json", tmp) == JSON_RETRY) { // surtout ne pas reecrire : les autres jours seraient perdus
+      rt.lastHistorySave = millis() - HISTORY_SAVE_PERIOD_MS + HISTORY_RETRY_MS;
+      return false;
+    }
+    if (tmp["days"].is<JsonArray>()) {
       // Copy while tmp is still alive. A JsonArray is only a non-owning view.
       JsonArray sourceDays = tmp["days"].as<JsonArray>();
       for (JsonObject src : sourceDays) {
@@ -1908,10 +2011,6 @@ static void saveHistory() {
         dst["meterRefKWh"] = src["meterRefKWh"] | 0.0f;
         if (src["meterTotalWh"].is<double>()) dst["meterTotalWh"] = src["meterTotalWh"].as<double>();
       }
-    } else if (err) {
-      Serial.printf("[History] JSON invalide ignore: %s\n", err.c_str());
-    } else {
-      Serial.println("[History] Structure invalide ignoree");
     }
   }
 
@@ -1930,20 +2029,10 @@ static void saveHistory() {
 
   while (days.size() > 31) days.remove(0);
 
-  File out = LittleFS.open("/history.tmp", "w");
-  if (out) {
-    size_t written = serializeJson(doc, out);
-    out.close();
-    if (!written || !LittleFS.rename("/history.tmp", "/history.json")) {
-      LittleFS.remove("/history.tmp");
-      reportError("Echec d'ecriture /history.json", ERROR_STORAGE);
-    } else {
-      histSnapTake();
-    }
-  } else {
-    reportError("Impossible d'écrire /history.json", ERROR_STORAGE);
-  }
-  rt.lastHistorySave = millis(); 
+  bool ok = writeJsonAtomic("/history.json", doc);
+  if (ok) histSnapTake(); else reportError("Echec d'ecriture /history.json", ERROR_STORAGE);
+  rt.lastHistorySave = ok ? millis() : millis() - HISTORY_SAVE_PERIOD_MS + HISTORY_RETRY_MS;
+  return ok;
 }
 
 // Sauvegarde periodique : seulement si quelque chose a change depuis la derniere ecriture reussie.
@@ -1974,8 +2063,8 @@ static void fillMonthlyEntry(JsonObject o, uint32_t monthKey, uint32_t heatedSec
 
 // Persist the running current-month totals (rt.month*) into /monthly.json,
 // keeping past months untouched and capping the archive at MONTHLY_HISTORY_MAX entries.
-static void saveMonthly() {
-  if (rt.monthKey == 0) return;
+static bool saveMonthly(uint32_t countedCycle) {
+  if (rt.monthKey == 0) return false;
   purgeHistoryIfLow();
   JsonDocument doc;
   JsonArray months = doc["months"].to<JsonArray>();
@@ -1989,12 +2078,12 @@ static void saveMonthly() {
                      rt.monthMeterWh, rt.monthMeterRefWh);
     curAdded = true;
   };
-  File in = LittleFS.open("/monthly.json", "r");
-  if (in) {
+  uint32_t lastCycle = countedCycle;
+  {
     JsonDocument tmp;
-    DeserializationError err = deserializeJson(tmp, in);
-    in.close();
-    if (!err && tmp.is<JsonObject>() && tmp["months"].is<JsonArray>()) {
+    if (readJsonFile("/monthly.json", tmp) == JSON_RETRY) return false; // surtout ne pas reecrire : les autres mois seraient perdus
+    lastCycle = max(lastCycle, lastCycleSane(tmp["lastCycle"] | 0));
+    if (tmp["months"].is<JsonArray>()) {
       JsonArray sourceMonths = tmp["months"].as<JsonArray>();
       for (JsonObject src : sourceMonths) {
         if (src.isNull()) continue;
@@ -2020,8 +2109,6 @@ static void saveMonthly() {
         dst["meterKWh"]    = src["meterKWh"]    | 0.0f;
         dst["meterRefKWh"] = src["meterRefKWh"] | 0.0f;
       }
-    } else if (err) {
-      Serial.printf("[Monthly] JSON invalide ignore: %s\n", err.c_str());
     }
   }
 
@@ -2036,34 +2123,42 @@ static void saveMonthly() {
     }
   }
 
-  File out = LittleFS.open("/monthly.tmp", "w");
-  if (out) {
-    size_t written = serializeJson(doc, out);
-    out.close();
-    if (!written || !LittleFS.rename("/monthly.tmp", "/monthly.json")) {
-      LittleFS.remove("/monthly.tmp");
-      reportError("Echec d'ecriture /monthly.json", ERROR_STORAGE);
-    }
-  } else {
-    reportError("Impossible d'écrire /monthly.json", ERROR_STORAGE);
-  }
+  if (lastCycle) doc["lastCycle"] = lastCycle; // meme ecriture que les totaux : les deux sont toujours coherents
+  if (writeJsonAtomic("/monthly.json", doc)) return true;
+  reportError("Echec d'ecriture /monthly.json", ERROR_STORAGE);
+  return false;
+}
+
+// Repere utilisable ? Un jour dans le futur vient d'une horloge fausse : l'ignorer, sinon plus aucun vrai jour ne serait compte.
+static uint32_t lastCycleSane(uint32_t last) {
+  uint32_t nowC = cycleForNow();
+  return (nowC != 0 && last > cycleNext(nowC)) ? 0 : last;
+}
+
+// Dernier jour (cycle) deja compte dans le recap mensuel (0 = inconnu). false = illisible pour l'instant.
+static bool monthlyLastCycle(uint32_t &last) {
+  last = 0;
+  JsonDocument d;
+  if (readJsonFile("/monthly.json", d) == JSON_RETRY) return false;
+  last = lastCycleSane(d["lastCycle"] | 0);
+  if (last) return true;
+  if (!yearlyLoad(d)) return false; // fichiers de l'ancienne version
+  last = lastCycleSane(d["lastCycle"] | 0);
+  return true;
 }
 
 // Charge dans rt.month* le total deja enregistre pour le mois mk (YYYYMM) ; si le mois n'existe pas encore
 // dans /monthly.json, remet les compteurs du mois a 0. Fixe toujours rt.monthKey = mk.
-static void loadMonthInto(uint32_t mk) {
+// false = fichier illisible pour l'instant (rt.monthKey = 0 : a recharger).
+static bool loadMonthInto(uint32_t mk) {
   rt.monthKey = mk;
   rt.monthHeatedSec = rt.monthRelayOnSec = rt.monthTier1Sec = rt.monthTier2Sec = rt.monthNightSec = 0;
   rt.monthCycleWh = rt.monthPaidWh = rt.monthNativeEUR = rt.monthPaidEUR = 0.0f;
   rt.monthMeterWh = rt.monthMeterRefWh = 0.0f;
-  File in = LittleFS.open("/monthly.json", "r");
-  if (!in) return;
   JsonDocument d;
-  DeserializationError err = deserializeJson(d, in);
-  in.close();
-  if (err || !d.is<JsonObject>()) return;
+  if (readJsonFile("/monthly.json", d) == JSON_RETRY) { rt.monthKey = 0; return false; }
   JsonArray a = d["months"].as<JsonArray>();
-  if (a.isNull()) return;
+  if (a.isNull()) return true;
   for (JsonObject m : a) {
     if (m.isNull()) continue;
     if ((uint32_t)(m["monthKey"] | 0) == mk) {
@@ -2081,23 +2176,36 @@ static void loadMonthInto(uint32_t mk) {
       break;
     }
   }
+  return true;
+}
+
+// Mois (YYYYMM) du jour de cycle cid (annee*1000 + jour de l'annee, 0 = 1er janvier).
+static uint32_t cycleMonthKey(uint32_t cid) {
+  tm t = {};
+  t.tm_year = (int)(cid / 1000UL) - 1900;
+  t.tm_mon  = 0;
+  t.tm_mday = 1 + (int)(cid % 1000UL);
+  t.tm_hour = 12;
+  mktime(&t);
+  return (uint32_t)(t.tm_year + 1900) * 100UL + (uint32_t)(t.tm_mon + 1);
 }
 
 // Called once when a cycle (day) closes, with that day's final totals, right
 // before the day counters reset to 0. Rolls the running month over if needed.
-static void accumulateMonth(uint32_t heatedSec, uint32_t relayOnSec, uint32_t tier1Sec,
+// false = pas enregistre : le jour reste dans /history.json et sera ajoute plus tard par catchUpMonthly().
+static bool accumulateMonth(uint32_t heatedSec, uint32_t relayOnSec, uint32_t tier1Sec,
                              uint32_t tier2Sec, uint32_t nightSec,
                              float cycleWh, float paidWh, float nativeEUR, float paidEUR,
-                             float meterWh = 0.0f, float meterRefWh = 0.0f,
-                             uint32_t cycleId = 0, uint32_t mkForce = 0) {
-  // mkForce : mois impose (rattrapage d'un jour manque apres un redemarrage) ; sinon mois du cycle qui vient de se fermer.
-  uint32_t mk = mkForce ? mkForce : monthKeyForClosingCycle();
-  if (mk == 0) return; // horloge invalide : on ne peut pas dater le mois, on saute ce cumul
+                             float meterWh, float meterRefWh, uint32_t cycleId) {
+  uint32_t last;
+  if (cycleId == 0 || !monthlyLastCycle(last)) return false;
+  if (last != 0 && cycleId <= last) return true; // jour deja compte : jamais deux fois
+  uint32_t mk = cycleMonthKey(cycleId);
   if (rt.monthKey != mk) {
     // Changement de mois OU restauration ratee au boot (horloge pas encore valide, reboot entre le 1er a minuit
     // et la fin des HC...) : on repart du total deja enregistre pour ce mois dans /monthly.json s'il existe,
     // au lieu de repartir de 0 (sinon saveMonthly() ecraserait le mois avec ce seul jour).
-    loadMonthInto(mk);
+    if (!loadMonthInto(mk)) return false;
   }
   rt.monthHeatedSec  += heatedSec;
   rt.monthRelayOnSec += relayOnSec;
@@ -2110,17 +2218,17 @@ static void accumulateMonth(uint32_t heatedSec, uint32_t relayOnSec, uint32_t ti
   rt.monthPaidEUR    += paidEUR;
   rt.monthMeterWh    += meterWh;
   rt.monthMeterRefWh += meterRefWh;
-  saveMonthly();
-  if (cycleId) yearlyMarkCycle(cycleId); // ce jour est desormais compte dans le recap mensuel
+  if (!saveMonthly(cycleId)) {
+    rt.monthKey = 0; // totaux en RAM en avance sur le fichier : a recharger avant le prochain ajout
+    return false;
+  }
+  yearlyMarkCycle(cycleId);
+  return true;
 }
 
 static void restoreCurrentHistory() {
-  File in = LittleFS.open("/history.json", "r");
-  if (!in) return; 
-  JsonDocument d; 
-  DeserializationError err = deserializeJson(d, in);
-  in.close();
-  if (err || !d.is<JsonObject>()) return;
+  JsonDocument d;
+  if (readJsonFile("/history.json", d) != JSON_OK) return;
   JsonArray a = d["days"].as<JsonArray>();
   if (a.isNull()) return;
   for (JsonObject day : a) {
@@ -2154,52 +2262,37 @@ static void restoreCurrentMonth() {
   loadMonthInto(mk);
 }
 
-// Mois (YYYYMM) du jour de cycle cid (annee*1000 + jour de l'annee, 0 = 1er janvier).
-static uint32_t cycleMonthKey(uint32_t cid) {
-  tm t = {};
-  t.tm_year = (int)(cid / 1000UL) - 1900;
-  t.tm_mon  = 0;
-  t.tm_mday = 1 + (int)(cid % 1000UL);
-  t.tm_hour = 12;
-  mktime(&t);
-  return (uint32_t)(t.tm_year + 1900) * 100UL + (uint32_t)(t.tm_mon + 1);
-}
-
-// Au demarrage (rt.cycleId == 0), ajoute au recap mensuel les jours deja clos de /history.json qui n'y sont pas encore :
+// Au demarrage (et apres un echec d'ecriture), ajoute au recap mensuel les jours deja clos de /history.json qui n'y sont pas encore :
 // typiquement l'ESP32 etait eteint ou a redemarre au moment du changement de cycle (fin des HC), et accumulateMonth()
-// n'avait donc pas ete appele pour la veille. Repere : lastCycle de /yearly.json (dernier jour deja compte).
-static void catchUpMonthly(uint32_t currentCycle) {
-  JsonDocument y;
-  yearlyLoad(y);
-  uint32_t last = y["lastCycle"] | 0;
-  File in = LittleFS.open("/history.json", "r");
-  if (!in) return;
+// n'avait donc pas ete appele pour la veille. Repere : monthlyLastCycle() (dernier jour deja compte).
+// Retourne false s'il faut reessayer plus tard (fichier illisible ou ecriture ratee).
+static bool catchUpMonthly(uint32_t currentCycle) {
+  uint32_t last;
+  if (!monthlyLastCycle(last)) return false;
   JsonDocument h;
-  DeserializationError err = deserializeJson(h, in);
-  in.close();
-  if (err || !h["days"].is<JsonArray>()) return;
+  if (readJsonFile("/history.json", h) == JSON_RETRY) return false;
+  if (!h["days"].is<JsonArray>()) return true;
   JsonArray days = h["days"].as<JsonArray>();
   if (last == 0) {
     // Premier demarrage avec cette version : on considere les jours passes comme deja comptes (c'etait le fonctionnement normal).
     uint32_t mx = 0;
     for (JsonObject d : days) { uint32_t id = d["cycleId"] | 0; if (id < currentCycle && id > mx) mx = id; }
-    if (mx) { y["lastCycle"] = mx; yearlySave(y); }
-    return;
+    if (mx) yearlyMarkCycle(mx);
+    return true;
   }
   bool any = false;
   for (JsonObject d : days) {
     uint32_t id = d["cycleId"] | 0;
     if (id <= last || id >= currentCycle) continue;
-    uint32_t mk = cycleMonthKey(id);
-    if (mk == 0) continue;
     float mkWh = (float)(d["meterKWh"] | 0.0f) * 1000.0f, mrWh = (float)(d["meterRefKWh"] | 0.0f) * 1000.0f;
-    accumulateMonth(d["heatedSec"] | 0, d["relayOnSec"] | 0, d["tier1Sec"] | 0, d["tier2Sec"] | 0, d["nightSec"] | 0,
+    if (!accumulateMonth(d["heatedSec"] | 0, d["relayOnSec"] | 0, d["tier1Sec"] | 0, d["tier2Sec"] | 0, d["nightSec"] | 0,
                     (float)(d["energyKWh"] | 0.0f) * 1000.0f, (float)(d["paidKWh"] | 0.0f) * 1000.0f,
-                    d["nativeEUR"] | 0.0f, d["paidEUR"] | 0.0f, mkWh, mrWh, id, mk);
+                    d["nativeEUR"] | 0.0f, d["paidEUR"] | 0.0f, mkWh, mrWh, id)) return false;
     Serial.printf("[Monthly] rattrapage du jour %lu (absent du recap mensuel apres un arret)\n", (unsigned long)id);
     any = true;
   }
   if (any) restoreCurrentMonth(); // remet les compteurs du mois COURANT (le rattrapage a pu charger un mois plus ancien)
+  return true;
 }
 
 /* ============================================================
@@ -2327,12 +2420,8 @@ static bool heatSaveImpl(bool withOpen) {
 static void heatSave() { heatSaveImpl(false); }
 
 static void heatLoad() {
-  File in = LittleFS.open("/heat.json", "r");
-  if (!in) return;
   JsonDocument d;
-  DeserializationError err = deserializeJson(d, in);
-  in.close();
-  if (err || !d["segs"].is<JsonArray>()) return;
+  if (readJsonFile("/heat.json", d) != JSON_OK || !d["segs"].is<JsonArray>()) return;
   heatNSeg = 0;
   for (JsonArray r : d["segs"].as<JsonArray>()) {
     if (heatNSeg >= HEAT_SEG_MAX) break;
@@ -2749,12 +2838,8 @@ static int antHrMerge(JsonVariantConst hv) {
 }
 
 static void antHrLoad() {
-  File in = LittleFS.open("/ant_hr.json", "r");
-  if (!in) return;
   JsonDocument d;
-  DeserializationError err = deserializeJson(d, in);
-  in.close();
-  if (!err) antHrMerge(d["hr"]);
+  if (readJsonFile("/ant_hr.json", d) == JSON_OK) antHrMerge(d["hr"]);
 }
 
 /* ---------- Prevision figee au debut du cycle (pour la comparer au reel) ----------
@@ -2812,12 +2897,8 @@ static void antSave() {
 }
 
 static void antLoad() {
-  File in = LittleFS.open("/ant.json", "r");
-  if (!in) return;
   JsonDocument d;
-  DeserializationError err = deserializeJson(d, in);
-  in.close();
-  if (err || !d["recs"].is<JsonArray>()) return;
+  if (readJsonFile("/ant.json", d) != JSON_OK || !d["recs"].is<JsonArray>()) return;
   antNRec = 0;
   for (JsonObject o : d["recs"].as<JsonArray>()) {
     if (antNRec >= ANT_REC_MAX) break;
@@ -2893,12 +2974,8 @@ static void autoSave() {
 }
 
 static void autoLoad() {
-  File in = LittleFS.open("/ant_auto.json", "r");
-  if (!in) return;
   JsonDocument d;
-  DeserializationError err = deserializeJson(d, in);
-  in.close();
-  if (err) return;
+  if (readJsonFile("/ant_auto.json", d) != JSON_OK) return;
   autoSt = AutoState();
   autoSt.on = (int)(d["on"] | 0) == 1;
   autoSt.up = (uint8_t)min(255, (int)(d["up"] | 0));
@@ -3506,7 +3583,7 @@ void apiStemp() {
 void apiCheckpoint() {
   bool open = heatCurOpen && heatCurWh >= 1.0f;
   bool ok = heatSaveImpl(true);
-  if (rt.cycleId != 0) saveHistory();
+  if (rt.cycleId != 0 && !saveHistory()) ok = false;
   bool antOk = antCycSave(); // compteurs de la prevision (mesure du jour) ; false si prevision desactivee
   Serial.printf("[Checkpoint] journal=%s segments=%u chauffe_en_cours=%s prevision=%s\n", ok ? "OK" : "ECHEC", (unsigned)heatNSeg, open ? "oui" : "non", antOk ? "OK" : "non");
   String out = String("{\"ok\":") + (ok ? "true" : "false") + ",\"open\":" + (open ? "true" : "false") +
@@ -3531,7 +3608,7 @@ void apiAntRaw() {
    Si le Shelly ne repond plus, la pause est maintenue (on ne sait pas s'il a refroidi). Mode « monitor » : le relais n'est pas pilote. */
 static bool thermalGuard() {
   bool tKnown = rt.shellyConnected && !isnan(rt.shellyT);
-  // Seuil d'ALARME : une ligne dans le journal d'erreurs par episode (le buzzer, lui, est gere par le watchdog). Actif aussi en mode « monitor ».
+  // Seuil d'ALARME : une ligne dans le journal d'erreurs par episode (le buzzer, lui, est gere par le watchdog). Sans effet en mode « monitor » : le Shelly n'y est plus lu.
   bool crit = cfg.shellyTAlarmC > 0.0f && tKnown && rt.shellyT >= cfg.shellyTAlarmC;
   if (crit && !rt.thermCritLogged) {
     rt.thermCritLogged = true;
@@ -3565,8 +3642,55 @@ static bool thermalGuard() {
   return rt.thermHold;
 }
 
+/* Chauffe solaire avec hysteresis : on allume avec de la marge (canStart), on coupe seulement si la condition de base (canStay)
+   est perdue depuis SOLAR_OFF_DELAY_MS et apres SOLAR_MIN_ON_MS de marche. La protection thermique passe avant (tHold, dans tick()). */
+static bool solarGate(SolarGate &g, bool canStart, bool canStay, uint32_t now) {
+  if (!g.on) {
+    if (canStart) { g.on = true; g.onMs = now; g.badMs = 0; }
+  } else if (canStay) {
+    g.badMs = 0;
+  } else {
+    if (g.badMs == 0) g.badMs = now ? now : 1;
+    if ((uint32_t)(now - g.badMs) >= SOLAR_OFF_DELAY_MS && (uint32_t)(now - g.onMs) >= SOLAR_MIN_ON_MS) g.on = false;
+  }
+  return g.on;
+}
+static SolarGate gateTier1, gateTier2;
+
+// Soleil rentable (tier1) / vrai surplus (tier2), avec "margin" W de reserve.
+static bool tier1Ok(float margin) {
+  return !isnan(rt.restHouse) && !isnan(rt.shellyW) && ((cfg.heaterW + rt.restHouse + margin) * cfg.hp < cfg.heaterW * cfg.hc);
+}
+static bool tier2Ok(float margin) {
+  return !isnan(rt.restHouse) && !isnan(rt.shellyW) && (rt.restHouse + cfg.heaterW + margin <= 0);
+}
+
+// Passage en « sans Shelly » : effectif seulement quand le Shelly a confirme l'arret. S'il ne repond plus, on attend que sa
+// minuterie de securite ait eu le temps de couper, puis on bascule en le signalant.
+static void monitorService(uint32_t now) {
+  if (!rt.monitorPending) return;
+  bool offOk = rt.shellyConnected && !rt.shellyOn && !shellyCmd.active;
+  bool never = !cfg.shellyIp.length() || rt.lastShellySuccessMs == 0; // jamais vu depuis le demarrage : rien a arreter d'ici
+  bool late  = !rt.shellyConnected && (uint32_t)(now - rt.monitorPendingMs) >= MONITOR_WAIT_MAX_MS;
+  if (!offOk && !never && !late) return;
+  if (!offOk) reportError("Mode sans Shelly : arret du relais NON confirme, a verifier sur place", ERROR_SHELLY);
+  rt.monitorPending = false;
+  shellyCmd.active = false;
+  cfg.mode = "monitor";
+  // Plus aucune lecture du Shelly dans ce mode : ne pas laisser d'anciennes valeurs a l'ecran.
+  rt.shellyConnected = false; rt.shellyOn = false; rt.shellyOvertemp = false; rt.thermHold = false;
+  rt.shellyW = NAN; rt.shellyT = NAN; rt.shellyTimerEnd = 0;
+  saveConfig();
+  Serial.printf("[Mode] sans Shelly actif (arret %s)\n", offOk ? "confirme" : "NON confirme");
+}
+
+static uint32_t catchUpRetryMs = 0; // 0 = rien en attente ; sinon instant du dernier essai de rattrapage du recap mensuel
+static void catchUpNow(uint32_t currentCycle) {
+  catchUpRetryMs = catchUpMonthly(currentCycle) ? 0 : (millis() | 1UL);
+}
+
 void tick(uint32_t dt) {
-  bool tHold = thermalGuard();
+  bool tHold = thermalGuard() || rt.monitorPending; // arret force : surchauffe du Shelly, ou passage en « sans Shelly »
   uint32_t currentCycle = cycleForNow();
   if (currentCycle == 0) {
     // Securite thermique inconditionnelle : on tente l'arret meme si rt.shellyOn est perime (derniere lecture
@@ -3576,14 +3700,19 @@ void tick(uint32_t dt) {
     Serial.println("[Decision] horloge invalide: aucune decision automatique de quota");
     return;
   }
-  if (currentCycle != rt.cycleId) {
-    if (rt.cycleId != 0) {
-      accumulateMonth(rt.heatedSec, rt.relayOnSec, rt.tier1Sec, rt.tier2Sec, rt.nightSec,
+  if (rt.cycleId == 0 || !cycleKeepOpen(currentCycle, rt.cycleId)) {
+    if (rt.cycleId > currentCycle) {
+      // L'horloge etait dans le futur et vient d'etre corrigee : ce faux jour n'est compte nulle part.
+      Serial.println("[Quota] horloge corrigee vers le passe : jour en cours recharge");
+    } else if (rt.cycleId != 0) {
+      saveHistory(); // valeurs finales du jour : le rattrapage du mois part de ce fichier si l'ajout ci-dessous echoue
+      bool counted = accumulateMonth(rt.heatedSec, rt.relayOnSec, rt.tier1Sec, rt.tier2Sec, rt.nightSec,
                        rt.cycleWh, rt.paidWh, rt.nativeEUR, rt.paidEUR,
                        rt.meterOk ? rt.meterCycleWh : 0.0f, meterRefWh(), rt.cycleId);
+      if (!counted) catchUpRetryMs = millis() | 1UL;
       antCycleClose(rt.cycleId); // enregistre le besoin / le solaire / la temperature du cycle qui se ferme
     } else {
-      catchUpMonthly(currentCycle); // demarrage : jours clos pas encore comptes dans le recap mensuel
+      catchUpNow(currentCycle); // demarrage : jours clos pas encore comptes dans le recap mensuel
     }
     heatSegClose(); relayIvClose(); if (heatDirty) heatSave(); // une chauffe (ou un relais allume) en cours ne traverse pas le changement de cycle
     rt.cycleId = currentCycle;
@@ -3595,6 +3724,8 @@ void tick(uint32_t dt) {
                   (unsigned long)rt.cycleId, (unsigned long)rt.heatedSec);
     saveHistory();
   }
+
+  if (catchUpRetryMs != 0 && (uint32_t)(millis() - catchUpRetryMs) >= HISTORY_RETRY_MS) catchUpNow(rt.cycleId);
 
   antTick(dt); // modele du ballon + plan ; sans effet sur la commande hors mode full + antMode "on"
   if (cfg.mode != "full") { if (heatCurOpen) heatSegClose(); relayIvClose(); } // le journal ne couvre que le mode full
@@ -3611,6 +3742,8 @@ void tick(uint32_t dt) {
       Serial.println("[Manuel] etat Shelly non confirme : decision reportee (pas de commande ce tick)");
     } else if (rt.shellyOn != desired) {
       shellySet(desired);
+    } else if (desired) {
+      shellyKeepOn();
     }
 
     bool heating = rt.shellyConnected && rt.shellyOn && !isnan(rt.shellyW) && rt.shellyW >= cfg.thermostatW;
@@ -3636,8 +3769,7 @@ void tick(uint32_t dt) {
   if (cfg.mode == "full") {
     uint16_t minute = nowMin();
     bool hc = inHC(minute);
-    bool dataOK = !isnan(rt.restHouse) && !isnan(rt.shellyW);
-    bool tier1 = dataOK && ((cfg.heaterW + rt.restHouse) * cfg.hp < cfg.heaterW * cfg.hc);
+    bool tier1 = solarGate(gateTier1, tier1Ok(SOLAR_ON_MARGIN_W), tier1Ok(0.0f), millis());
     // Prevision : seulement si le mode EFFECTIF est "on" (antMode "on", ou "auto" en phase active) ET plan valide. Sinon (off, shadow, donnee manquante)
     // le comportement est exactement celui du full classique : HC complete + tier1.
     bool antActive = antEffOn() && ant.valid;
@@ -3672,6 +3804,7 @@ void tick(uint32_t dt) {
       }
     } else if (desired && rt.shellyOn) {
       Serial.println("[Full] final=ON action=AUCUNE_COMMANDE raison=relais_deja_confirme_ON");
+      shellyKeepOn();
     }
 
     bool heating = rt.shellyConnected && rt.shellyOn && !isnan(rt.shellyW) && rt.shellyW >= cfg.thermostatW;
@@ -3703,17 +3836,17 @@ void tick(uint32_t dt) {
   uint16_t minute = nowMin();
   bool hc = inHC(minute);
   bool quota = rt.heatedSec >= (uint32_t)(cfg.quotaH * 3600.0f);
-  bool dataOK = !isnan(rt.restHouse) && !isnan(rt.shellyW);
   uint32_t quotaTargetSec = (uint32_t)(cfg.quotaH * 3600.0f);
   uint32_t quotaRemainingSec = rt.heatedSec >= quotaTargetSec ? 0 : quotaTargetSec - rt.heatedSec;
   uint32_t hcRemainingSec = secondsUntilHcEnd(minute);
 
-  bool tier1 = dataOK && ((cfg.heaterW + rt.restHouse) * cfg.hp < cfg.heaterW * cfg.hc);
-  bool tier2 = dataOK && (rt.restHouse + cfg.heaterW <= 0);
+  bool tier1 = solarGate(gateTier1, tier1Ok(SOLAR_ON_MARGIN_W), tier1Ok(0.0f), millis());
+  bool tier2 = solarGate(gateTier2, tier2Ok(SOLAR_ON_MARGIN_W), tier2Ok(0.0f), millis());
 
   // The quota only overrides Ecojoko at the last possible moment in HC:
   // if we wait any longer, the remaining HC duration cannot meet the target.
-  bool quotaDecision = hc && !quota && hcRemainingSec <= quotaRemainingSec;
+  // Once started, it stays on until the quota is met or HC ends (no ON/OFF/ON at the threshold).
+  bool quotaDecision = hc && !quota && (rt.forcedNight || hcRemainingSec <= quotaRemainingSec);
   rt.forcedNight = quotaDecision;
   // Once the quota is met, Ecojoko may still use a real solar surplus at any
   // time. Before that, tier1 remains the normal HP optimisation rule.
@@ -3747,6 +3880,7 @@ void tick(uint32_t dt) {
     }
   } else if (desired && rt.shellyOn) {
     Serial.println("[Decision] final=ON action=AUCUNE_COMMANDE raison=relais_deja_confirme_ON");
+    shellyKeepOn();
   }
   bool heating = rt.shellyConnected && rt.shellyOn && !isnan(rt.shellyW) && rt.shellyW >= cfg.thermostatW;
   uint32_t quotaBefore = rt.heatedSec;
@@ -3836,6 +3970,8 @@ static String statusJson() {
     }
   }
   d["shellyOn"] = rt.shellyOn;
+  d["monitorPending"] = rt.monitorPending;
+  d["shellyTimerSec"] = (rt.shellyConnected && rt.shellyTimerEnd > epoch) ? (int)(rt.shellyTimerEnd - epoch) : 0; // minuterie de securite du Shelly
   
   if (!isnan(rt.shellyW)) d["shellyW"] = rt.shellyW;
   else d["shellyW"] = nullptr;
@@ -3863,12 +3999,21 @@ static String statusJson() {
   return s;
 }
 
+// Redemarrage volontaire : ecrit d'abord tout ce qui n'est qu'en RAM (comme le bouton « Sauvegarder maintenant »).
+static void saveAndRestart() {
+  heatSaveImpl(true);
+  if (rt.cycleId != 0) saveHistory();
+  antCycSave();
+  delay(300);
+  ESP.restart();
+}
+
 void apiConfig() {
   if (server.method() == HTTP_GET) {
     JsonDocument d;
     d["wifiSsid"] = cfg.wifiSsid; d["wifiPassword"] = cfg.wifiPassword.length() ? PASS_MASK : "";
     d["ecoEmail"] = cfg.ecoEmail; d["ecoPassword"] = cfg.ecoPassword.length() ? PASS_MASK : "";
-    d["shellyIp"] = cfg.shellyIp; d["mode"] = cfg.mode;
+    d["shellyIp"] = cfg.shellyIp; d["mode"] = rt.monitorPending ? String("monitor") : cfg.mode;
     d["manualTimer"] = cfg.manualTimer; d["manualStart"] = cfg.manualStart; d["manualEnd"] = cfg.manualEnd;
     d["hcStart"] = cfg.hcStart; d["hcEnd"] = cfg.hcEnd; d["heaterW"] = cfg.heaterW;
     d["thermostatW"] = cfg.thermostatW;
@@ -3910,6 +4055,17 @@ void apiConfig() {
       if (d.containsKey("antMode")) {
         String m = d["antMode"].as<String>();
         if (m != "off" && m != "shadow" && m != "on" && m != "auto") { server.send(400, "text/plain", "antMode : off, shadow, on ou auto"); return; }
+      }
+      if (d.containsKey("hcStart") || d.containsKey("hcEnd")) {
+        int s = d.containsKey("hcStart") ? d["hcStart"].as<int>() : (int)cfg.hcStart, e = d.containsKey("hcEnd") ? d["hcEnd"].as<int>() : (int)cfg.hcEnd;
+        if (s < 0 || s > 1439 || e < 0 || e > 1439 || s == e) { server.send(400, "text/plain", "Heures creuses : debut et fin differents, entre 0 et 1439 minutes"); return; }
+      }
+      if (d.containsKey("mode")) {
+        String m = d["mode"].as<String>();
+        if (m != "auto" && m != "manual" && m != "monitor" && m != "full") { server.send(400, "text/plain", "Mode inconnu"); return; }
+      }
+      if (d.containsKey("ecoGraceSec") && (d["ecoGraceSec"].as<int>() < 0 || d["ecoGraceSec"].as<int>() > 600)) {
+        server.send(400, "text/plain", "Periode de grace Ecojoko : 0 a 600 s"); return;
       }
       if (d.containsKey("tankLiters") && (d["tankLiters"].as<int>() < 50 || d["tankLiters"].as<int>() > 1000)) {
         server.send(400, "text/plain", "Volume du ballon : entre 50 et 1000 L"); return;
@@ -3980,10 +4136,17 @@ void apiConfig() {
     if (d.containsKey("ecoPassword") && d["ecoPassword"].as<String>() != PASS_MASK) cfg.ecoPassword = d["ecoPassword"].as<String>();
     if (d.containsKey("shellyIp")) cfg.shellyIp = d["shellyIp"].as<String>();
     
-    String requestedMode = cfg.mode;
-    if (d.containsKey("mode")) requestedMode = d["mode"].as<String>();
-    if (requestedMode == "monitor" && cfg.mode != "monitor" && rt.shellyOn) { shellySet(false); }
-    cfg.mode = requestedMode;
+    if (d.containsKey("mode")) {
+      String requestedMode = d["mode"].as<String>();
+      if (requestedMode == "monitor" && cfg.mode != "monitor") {
+        // Pas de bascule immediate : la boucle de controle coupe le relais, attend la confirmation, puis change de mode (monitorService).
+        if (!rt.monitorPending) { rt.monitorPending = true; rt.monitorPendingMs = millis(); }
+      } else {
+        rt.monitorPending = false;
+        if (requestedMode != cfg.mode) rt.forcedNight = false;
+        cfg.mode = requestedMode;
+      }
+    }
     
     if (d.containsKey("manualTimer")) cfg.manualTimer = d["manualTimer"].as<bool>();
     if (d.containsKey("manualStart")) cfg.manualStart = d["manualStart"].as<uint16_t>();
@@ -4030,15 +4193,19 @@ void apiConfig() {
     String newNet = String(cfg.staticIp ? "1" : "0") + cfg.ip + "|" + cfg.gw + "|" + cfg.mask + "|" + cfg.dns;
     if (d.containsKey("pvKwc")) antRefresh(); // le nouveau coefficient de depart s'applique tout de suite
     
-    saveConfig();
+    bool saved = saveConfig();
     wdSetPins(cfg.wdHbPin, cfg.wdErrPin); // pris en compte tout de suite, sans redemarrage
     wdSetTxPin(cfg.wdTxPin);
     wdMuteChanged(); // plage ou duree modifiee : le C3 recoit tout de suite la nouvelle duree de silence
+    if (!saved) { // reglages actifs mais perdus au prochain redemarrage : le dire, et ne pas redemarrer
+      server.send(500, "text/plain", "Reglages appliques mais NON enregistres (memoire). Redemarrez l'ESP32 puis recommencez.");
+      return;
+    }
     server.send(200, "text/plain", "OK");
     bool clockChanged = cfg.autoTime != oldAutoTime ||
                         (!cfg.autoTime && cfg.manualEpoch != oldManualEpoch);
     if (cfg.wifiSsid != oldSsid || cfg.wifiPassword != oldPass || newNet != oldNet || clockChanged) {
-      delay(500); ESP.restart();
+      delay(500); saveAndRestart();
     }
   }
 }
@@ -4072,8 +4239,8 @@ void apiSnooze() {
 
 void apiReboot() {
   server.send(200, "text/plain", "OK");
-  delay(300);
-  ESP.restart();
+  delay(300); // laisse partir la reponse
+  saveAndRestart();
 }
 
 void apiManual() {
@@ -4091,6 +4258,9 @@ void apiHistory() {
   f.close();
 }
 
+// Mois auquel sera compte le cycle en cours. Le 1er du mois, avant la fin des HC, c'est encore le mois precedent.
+static uint32_t liveMonthKey() { return rt.cycleId ? cycleMonthKey(rt.cycleId) : monthKeyForToday(); }
+
 // Serves /monthly.json, adding today's in-progress cycle on top of the
 // current month's already-committed totals so the recap looks live -
 // without persisting that partial day early.
@@ -4099,7 +4269,7 @@ void apiMonthly() {
   JsonArray months = doc["months"].to<JsonArray>();
   File in = LittleFS.open("/monthly.json", "r");
   bool currentMonthFound = false;
-  uint32_t todayKey = monthKeyForToday();
+  uint32_t todayKey = liveMonthKey();
   if (in) {
     JsonDocument tmp;
     DeserializationError err = deserializeJson(tmp, in);
@@ -4187,7 +4357,7 @@ void apiYearly() {
       }
     }
   }
-  uint32_t todayKey = monthKeyForToday();
+  uint32_t todayKey = liveMonthKey();
   if (todayKey != 0) {
     JsonDocument live;
     JsonObject lo = live.to<JsonObject>();
@@ -4303,10 +4473,11 @@ static void diagAppendLog(const String &line) {
     int cut = content.indexOf('\n', content.length() - (DIAG_LOG_MAX_BYTES * 2 / 3));
     content = (cut >= 0) ? content.substring(cut + 1) : line + "\n";
   }
-  File out = LittleFS.open("/boot_log.txt", "w");
+  File out = LittleFS.open("/boot_log.tmp", "w");
   if (!out) return;
-  out.print(content);
+  size_t written = out.print(content);
   out.close();
+  if (written != content.length() || !LittleFS.rename("/boot_log.tmp", "/boot_log.txt")) LittleFS.remove("/boot_log.tmp");
 }
 
 // Appele apres chaque server.handleClient() : garde la requete dans l'anneau RAM et trace les lenteurs dans /boot_log.txt.
@@ -4330,7 +4501,11 @@ static void diagWebAfter(uint32_t ms) {
       String line = String("web_lent uri=") + diagWebUri + " client=" + diagWebIp + " duree=" + String(ms) + "ms" +
                     " heapLibre=" + String(ESP.getFreeHeap()) + " rssi=" + String(WiFi.RSSI()) +
                     " heure=" + diagFormatEpoch((uint32_t)time(nullptr));
-      diagAppendLog(line);
+      // Hors webRoute() : le verrou n'est pas tenu ici, et la tache de controle ecrit dans le meme fichier.
+      if (xSemaphoreTake(ioMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+        diagAppendLog(line);
+        xSemaphoreGive(ioMutex);
+      }
     }
   }
 }
@@ -4568,17 +4743,17 @@ static bool impReadRow(ImpRow &r, JsonVariantConst o, const char *keyName, bool 
   return true;
 }
 
-static void impLoadRows(const char *path, const char *arrName, const char *keyName, bool monthly, std::vector<ImpRow> &rows) {
-  File in = LittleFS.open(path, "r");
-  if (!in) return;
+// false = fichier existant illisible pour l'instant : l'import doit etre refuse, sinon il ecraserait tout.
+static bool impLoadRows(const char *path, const char *arrName, const char *keyName, bool monthly, std::vector<ImpRow> &rows, uint32_t &lastCycle) {
   JsonDocument d;
-  DeserializationError err = deserializeJson(d, in);
-  in.close();
-  if (err || !d[arrName].is<JsonArray>()) return;
+  if (readJsonFile(path, d) == JSON_RETRY) return false;
+  lastCycle = d["lastCycle"] | 0;
+  if (!d[arrName].is<JsonArray>()) return true;
   for (JsonVariantConst v : d[arrName].as<JsonArrayConst>()) {
     ImpRow r;
     if (impReadRow(r, v, keyName, monthly, false)) rows.push_back(r);
   }
+  return true;
 }
 
 static void impSendResult(int added, int skipped, int rejected, size_t total) {
@@ -4631,7 +4806,11 @@ static void apiImportRows(bool monthly) {
   if (!impPrepare(body, in, arrName)) return;
 
   std::vector<ImpRow> rows;
-  impLoadRows(path, arrName, keyName, monthly, rows);
+  uint32_t lastCycle = 0;
+  if (!impLoadRows(path, arrName, keyName, monthly, rows, lastCycle)) {
+    server.send(503, "text/plain", "Fichier actuel illisible pour l'instant : rien n'a ete importe, reessayez apres un redemarrage de l'ESP");
+    return;
+  }
 
   uint32_t liveKey = monthly ? monthKeyForToday() : rt.cycleId;
   bool liveEmpty = monthly ? (rt.monthCycleWh <= 0.0f && rt.monthHeatedSec == 0)
@@ -4677,11 +4856,15 @@ static void apiImportRows(bool monthly) {
         for (int i = 0; i < 5; ++i) o[IMP_U[i]] = rows[k].u[i];
         for (int i = 0; i < 8; ++i) o[IMP_F[i]] = rows[k].f[i];
       }
-      yearlyFoldOldest(ta, nOut);
+      if (!yearlyFoldOldest(ta, nOut)) {
+        server.send(503, "text/plain", "Recap annuel illisible ou non enregistre : rien n'a ete importe, reessayez apres un redemarrage de l'ESP");
+        return;
+      }
     }
     while (rows.size() > maxN) rows.erase(rows.begin());
 
     JsonDocument out;
+    if (monthly && lastCycle) out["lastCycle"] = lastCycle; // repere du dernier jour compte : a conserver
     JsonArray arr = out[arrName].to<JsonArray>();
     for (const ImpRow &r : rows) {
       JsonObject o = arr.add<JsonObject>();
@@ -5336,7 +5519,7 @@ static void wdEvaluate(uint32_t now) {
   const bool cmdBad   = ctrl && wd.cmdFailSince != 0 && (uint32_t)(now - wd.cmdFailLast) <= WD_CMD_FAIL_GAP_MS;
   const bool clockBad = ctrl && time(nullptr) < 946684800;
   // Surchauffe : (1) Shelly au-dessus du seuil d'alarme, tout de suite ; (2) Shelly devenu injoignable PENDANT la protection thermique
-  // (il etait trop chaud et ne repond plus : coupure d'alimentation, wifi tombe, ou pire) : 2 min. Actifs aussi en mode « monitor ».
+  // (il etait trop chaud et ne repond plus : coupure d'alimentation, wifi tombe, ou pire) : 2 min. Sans effet en mode « monitor » (Shelly non lu).
   const bool tKnown   = rt.shellyConnected && !isnan(rt.shellyT);
   const bool overheat = cfg.shellyTAlarmC > 0.0f && tKnown && rt.shellyT >= cfg.shellyTAlarmC;
   const bool lostHot  = rt.thermHold && !rt.shellyConnected;
@@ -5575,9 +5758,10 @@ void appSetup() {
 
   LittleFS.begin(true);
   readConfig();
-  if (cfg.lastFwBuild != FW_BUILD) { // nouveau firmware flashe (FW_BUILD change a chaque compilation) : retour au mode principal
+  if (!cfgProtected && cfg.lastFwBuild != FW_BUILD) { // nouveau firmware flashe (FW_BUILD change a chaque compilation) : retour au mode principal
     Serial.printf("[Boot] nouveau firmware (mode precedent=%s) : mode full\n", cfg.mode.c_str());
     cfg.mode = "full";
+    if (cfg.ecoGraceSec == 15) cfg.ecoGraceSec = 60; // ancienne valeur par defaut, trop courte
     cfg.lastFwBuild = FW_BUILD;
     saveConfig();
   }
@@ -5594,7 +5778,10 @@ void appSetup() {
   applyClockConfig();
   diagBootReport();
   rt.cycleId = cycleForNow();
-  if (rt.cycleId != 0) restoreCurrentHistory();
+  if (rt.cycleId != 0) {
+    restoreCurrentHistory();
+    catchUpNow(rt.cycleId); // l'heure survit a un redemarrage logiciel : tick() ne passerait pas par son propre rattrapage
+  }
   restoreCurrentMonth();
 
   webRoute("/",             HTTP_GET,  serveIndex);
@@ -5628,8 +5815,8 @@ void appSetup() {
     diagWebTag(server.uri().c_str());
     server.send(404, "text/plain", "Not found");
   });
-  static const char *HDRS_COLLECT[] = {"If-None-Match"}; // necessaire a la revalidation 304 de la page d'accueil
-  server.collectHeaders(HDRS_COLLECT, 1);
+  static const char *HDRS_COLLECT[] = {"If-None-Match", "Origin"}; // revalidation 304 de la page d'accueil ; controle d'origine des POST (webRoute)
+  server.collectHeaders(HDRS_COLLECT, 2);
   server.begin();
   
   rt.lastTick = millis();
@@ -5665,11 +5852,7 @@ static void ecoBlockedService(uint32_t now) {
                 String(rt.ecoFailCount) + ") dernier_message=" + rt.error + " heure=" + diagFormatEpoch((uint32_t)time(nullptr));
   Serial.println("[Ecojoko] " + line);
   diagAppendLog(line);
-  heatSaveImpl(true);
-  if (rt.cycleId != 0) saveHistory();
-  antCycSave();
-  delay(300);
-  ESP.restart();
+  saveAndRestart();
 }
 
 // Un seul passage de la boucle de controle (watchdog C3, Wi-Fi, Ecojoko/Shelly, decision du relais, meteo).
@@ -5695,6 +5878,7 @@ static void controlPass() {
     if (rawDt == dt) rt.lastTick += dt * 1000UL; else rt.lastTick = now;
     sample();
     tick(dt);
+    monitorService(millis());
     // Meteo : seulement si ce passage n'a pas deja ete long (marge avec le detecteur de blocage).
     if ((uint32_t)(millis() - now) < 20000UL) antService(millis());
   }

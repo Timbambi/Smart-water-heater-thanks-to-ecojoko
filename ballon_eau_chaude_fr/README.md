@@ -105,6 +105,9 @@ Aucune dépendance à Home Assistant ou à un cloud pour le fonctionnement de ba
 - **Interface web** : page unique (`index.html`), servie en gzip, avec onglets Accueil / Historique / Prévision / Réglages / Système
 - **Modes de fonctionnement** : `auto` (quota, historique), `manual`, `monitor`, **`full`** (mode recommandé par défaut : chauffe dès que c'est rentable en HP, et systématiquement pendant les heures creuses)
 - **Prévision** : estimation du besoin et de la production solaire à partir de l'historique appris (sans sonde de température pour l'instant). Quatre états : désactivée, observation, active, et **auto**, qui bascule seule entre observation et active selon un verdict de rentabilité (« Passer en actif ? »)
+- **Arrêt automatique du relais** : chaque ordre d'allumage porte une minuterie décomptée dans le module (`toggle_after`). Si l'ESP32 tombe en panne, le relais s'ouvre seul : 15 min après en chauffe solaire, 10 min après la fin des heures creuses la nuit. Si le module ne gère pas cette minuterie, le journal d'erreurs le signale après 3 allumages
+- **Chauffe solaire stabilisée** : allumage avec 200 W de marge, arrêt après 2 min sous le seuil, 5 min de marche minimum (la protection thermique reste prioritaire)
+- **Fichiers protégés** : écriture vérifiée avant remplacement, copie de secours des réglages (`/config.bak`), fichier abîmé mis de côté en `.bad` au lieu d'être écrasé
 - **Chien de garde C3** : liaison GPIO (battement de cœur / alarme) + liaison série pour la mise en silence à distance de l'alarme
 
 ---
