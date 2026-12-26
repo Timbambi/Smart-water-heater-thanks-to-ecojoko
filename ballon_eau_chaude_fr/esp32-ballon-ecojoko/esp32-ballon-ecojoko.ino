@@ -4,6 +4,9 @@
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <LittleFS.h>
+#include <Preferences.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
 #include <ArduinoJson.h>
 #include <time.h>
 #include <sys/time.h>
@@ -12,6 +15,7 @@
 #include <algorithm>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include "page_web.h" // page web compressee, generee par index/generer_page.mjs
 
 /* ============================================================
    ESP32 – Ballon d'eau chaude piloté par Ecojoko + Shelly 1PM Gen3
@@ -19,7 +23,11 @@
 
 // Version du programme : a incrementer a la main a chaque modification (format AAAA.MM.JJ-n, comparable en texte).
 // FW_BUILD change tout seul a chaque compilation : si l'heure affichee dans Systeme n'a pas bouge, le flash n'est pas passe.
-static const char FW_VERSION[] = "2026.12.24-1";
+#define FW_VERSION_TXT "2026.12.26-1"
+static const char FW_VERSION[] = FW_VERSION_TXT;
+// Signature cherchee dans tout fichier recu par le Wi-Fi : un .bin qui ne la contient pas n'est pas un programme du ballon.
+static const char FW_MARK[] = "BALLON-ECOJOKO-FW:" FW_VERSION_TXT "|";
+constexpr size_t FW_MARK_PREFIX = 18; // longueur de "BALLON-ECOJOKO-FW:"
 static const char FW_BUILD[]   = __DATE__ " " __TIME__;
 constexpr uint32_t CONTROL_PERIOD_MS = 5000; // Fréquence de la boucle de contrôle (5s)
 constexpr uint32_t MIN_OFF_TO_ON_MS = 60000; // 1 min mini entre un OFF et le ON suivant
@@ -67,7 +75,7 @@ constexpr uint32_t ERROR_CLEAR_DELAY_MS = 30000;
 constexpr uint16_t MONTHLY_HISTORY_MAX = 36; // 3 ans de detail mensuel (~250 octets/entree, ~9 Ko) ; au-dela, un mois sorti est replie dans /yearly.json
 constexpr uint8_t  YEARLY_HISTORY_MAX = 10;  // 10 ans de recap annuel : /yearly.json (mois replies) + mois encore presents dans /monthly.json
 // Garde-fou memoire LittleFS : sous ce seuil libre, l'historique est purge (le plus ancien d'abord).
-// Jamais touches : /config.json, /config.bak, /index.html, /eco_gateway.json, /boot_log.txt, /sos_log.json.
+// Jamais touches : /config.json, /config.bak, /eco_gateway.json, /boot_log.txt, /sos_log.json.
 constexpr size_t   STORAGE_MIN_FREE_BYTES = 32768;
 constexpr uint32_t STORAGE_PURGE_RETRY_MS = 600000UL; // si la purge n'a pas suffi, on ne reessaie pas avant 10 min
 constexpr uint8_t  PURGE_KEEP_DAYS   = 7;
@@ -281,7 +289,7 @@ struct DiagPhaseScope {
 struct Config {
   String wifiSsid, wifiPassword, ecoEmail, ecoPassword, shellyIp;
   String mode = "full"; // auto | manual | monitor | full (full = mode principal : defaut, et remis apres chaque flash)
-  String lastFwBuild;   // FW_BUILD du dernier demarrage : s'il change, un nouveau firmware vient d'etre flashe -> mode full
+  String lastFwBuild;   // FW_BUILD du dernier demarrage : s'il change, un nouveau firmware vient d'etre installe
   bool   manualTimer        = false;
   uint16_t manualStart      = 7 * 60, manualEnd     = 10 * 60;
   uint32_t manualEpoch      = 0;
@@ -440,19 +448,21 @@ static void diagWebTag(const char *uri) {
   diagWebIp[sizeof(diagWebIp) - 1] = '\0';
 }
 
+// Un site ouvert dans le navigateur ne doit pas pouvoir envoyer un ordre au ballon : le navigateur joint toujours l'origine
+// de la page a un POST vers un autre site. Pas d'en-tete Origin (curl, domotique) : accepte comme avant.
+static bool postOriginOk() {
+  String origin = server.header("Origin");
+  int sep = origin.indexOf("://");
+  return !origin.length() || (sep >= 0 && origin.substring(sep + 3).equalsIgnoreCase(server.hostHeader()));
+}
+
 // Remplace server.on(uri, methode, handler) : meme comportement, plus l'instrumentation.
 static void webRoute(const char *uri, HTTPMethod method, std::function<void()> fn) {
   server.on(uri, method, [uri, method, fn]() {
     diagWebTag(uri);
-    // Un site ouvert dans le navigateur ne doit pas pouvoir envoyer un ordre au ballon : le navigateur joint toujours l'origine
-    // de la page a un POST vers un autre site. Pas d'en-tete Origin (curl, domotique) : accepte comme avant.
-    if (method == HTTP_POST) {
-      String origin = server.header("Origin");
-      int sep = origin.indexOf("://");
-      if (origin.length() && (sep < 0 || !origin.substring(sep + 3).equalsIgnoreCase(server.hostHeader()))) {
-        server.send(403, "text/plain", "Commande refusee : elle ne vient pas de la page du ballon");
-        return;
-      }
+    if (method == HTTP_POST && !postOriginOk()) {
+      server.send(403, "text/plain", "Commande refusee : elle ne vient pas de la page du ballon");
+      return;
     }
     // Etat partage (cfg/rt/historiques/LittleFS) avec controlTask() : voir le commentaire pres de ioMutex.
     if (xSemaphoreTake(ioMutex, IO_MUTEX_WEB_WAIT_TICKS) == pdTRUE) {
@@ -931,6 +941,29 @@ static bool writeJsonAtomic(const char *path, JsonDocument &doc) {
 
 // true = /config.json existe mais n'a pas pu etre lu a ce demarrage : saveConfig() refuse de l'ecraser avec les valeurs par defaut.
 static bool cfgProtected = false;
+static bool cfgFromNvs = false; // reglages relus dans la NVS a ce demarrage : a reecrire dans /config.json
+
+/* Copie des reglages (mots de passe compris) dans la NVS : une zone de la flash separee de LittleFS. Elle survit a une mise a
+   jour, a un changement de partition et a un effacement des fichiers. Seul « Erase All Flash » dans l'IDE l'efface. */
+static void nvsSaveConfig(JsonDocument &d) {
+  String s;
+  serializeJson(d, s);
+  Preferences p;
+  if (!p.begin("ballon", false)) { reportError("Copie des reglages impossible (NVS)", ERROR_STORAGE); return; }
+  if (p.getString("cfg", "") != s && p.putString("cfg", s) != s.length()) reportError("Copie des reglages impossible (NVS)", ERROR_STORAGE);
+  p.end();
+}
+
+static bool nvsReadConfig(JsonDocument &d) {
+  d.clear();
+  Preferences p;
+  if (!p.begin("ballon", true)) return false; // jamais ecrite
+  String s = p.getString("cfg", "");
+  p.end();
+  if (s.length() && !deserializeJson(d, s) && d.is<JsonObject>()) return true;
+  d.clear();
+  return false;
+}
 
 bool readConfig() {
   Serial.println("[DEBUG] Lecture du fichier de configuration...");
@@ -940,10 +973,15 @@ bool readConfig() {
     JsonRead sb = readJsonFile("/config.bak", d); // copie ecrite a chaque sauvegarde
     if (sb != JSON_OK) {
       cfgProtected = (st == JSON_RETRY || sb == JSON_RETRY);
-      Serial.printf("[DEBUG] Configuration %s.\n", cfgProtected ? "illisible pour l'instant (fichier conserve)" : "absente");
-      return false;
+      if (!nvsReadConfig(d)) {
+        Serial.printf("[DEBUG] Configuration %s.\n", cfgProtected ? "illisible pour l'instant (fichier conserve)" : "absente");
+        return false;
+      }
+      reportError("Configuration restauree depuis la copie interne (NVS)", ERROR_STORAGE);
+      cfgFromNvs = true;
+    } else {
+      reportError("Configuration restauree depuis /config.bak", ERROR_STORAGE);
     }
-    reportError("Configuration restauree depuis /config.bak", ERROR_STORAGE);
   }
   
   cfg.wifiSsid         = d["wifiSsid"] | "";
@@ -1066,6 +1104,7 @@ bool saveConfig() {
     return false;
   }
   writeJsonAtomic("/config.bak", d); // copie de secours : son echec n'empeche rien
+  nvsSaveConfig(d);
   Serial.println("[DEBUG] Configuration sauvegardée.");
   return true;
 }
@@ -5697,47 +5736,198 @@ void wdFillStatus(JsonDocument &d) {
   if (mu > 0 && time(nullptr) >= 946684800) d["wdMuteUntil"] = (uint32_t)time(nullptr) + (uint32_t)mu * 60U;
 }
 
-// Page d'accueil : remplace serveStatic("/", ..., "/index.html") pour pouvoir tracer la requete.
-// Sert /index.html.gz (si present) en priorite : plus petit, donc moins de temps de transfert sur un Wi-Fi faible.
-// ETag + "no-cache" : le navigateur revalide a chaque chargement et recoit un 304 SANS corps tant que le fichier n'a pas
-// change (un rechargement ne coute plus qu'une reponse de quelques octets au lieu de ~100 Ko qui occupent loop()).
-static char     indexEtag[24] = "";
-static uint32_t indexEtagSize = 0;
-static bool     indexEtagGz   = false;
+/* ============================================================
+   7e. MISE A JOUR PAR LE WI-FI (page Systeme > Mise a jour du programme)
+   ============================================================
+   La flash a deux emplacements programme (partitions.csv). Le nouveau programme est ecrit dans l'emplacement libre : les
+   reglages, les mots de passe et l'historique (LittleFS, NVS) ne sont pas touches, et une coupure pendant l'envoi est sans effet.
+   Au redemarrage, le nouveau programme est « a l'essai » : otaService() le valide apres OTA_OK_AFTER_MS de Wi-Fi stable avec le
+   serveur web vivant. Plantage, coupure ou pas de Wi-Fi avant cela : l'ancien programme revient tout seul. */
+constexpr uint32_t OTA_OK_AFTER_MS  = 60000UL;
+constexpr uint32_t OTA_GIVE_UP_MS   = 600000UL;
+static volatile uint32_t webAliveMs = 0;   // dernier passage de loop() (serveur web)
+static bool   otaPending = false;          // programme en cours a l'essai
+static String otaErr;                      // erreur de l'envoi en cours ("" = tout va bien)
+static bool   otaStarted = false;          // un envoi accepte est en cours
+static size_t otaBytes = 0;
+static uint8_t otaMarkPos = 0;             // caracteres de FW_MARK deja reconnus
+static bool   otaMarkDone = false;
+static String otaNewVersion;
 
-static void serveIndex() {
-  bool gz = LittleFS.exists("/index.html.gz");
-  if (!gz && !LittleFS.exists("/index.html")) { server.send(404, "text/plain", "index.html absent"); return; }
-  File f = LittleFS.open(gz ? "/index.html.gz" : "/index.html", "r");
-  if (!f) { server.send(500, "text/plain", "lecture index impossible"); return; }
+static bool otaRunningPending() {
+  esp_ota_img_states_t st;
+  return esp_ota_get_state_partition(esp_ota_get_running_partition(), &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY;
+}
 
-  // Empreinte calculee une seule fois (relue seulement si le fichier change de taille ou de variante .gz).
-  uint32_t sz = (uint32_t)f.size();
-  if (indexEtag[0] == '\0' || indexEtagSize != sz || indexEtagGz != gz) {
-    uint32_t h = 2166136261UL; // FNV-1a
-    uint8_t buf[256];
-    size_t n;
-    while ((n = f.read(buf, sizeof(buf))) > 0) for (size_t i = 0; i < n; i++) { h ^= buf[i]; h *= 16777619UL; }
-    f.seek(0);
-    snprintf(indexEtag, sizeof(indexEtag), "\"%08lx-%lx\"", (unsigned long)h, (unsigned long)sz);
-    indexEtagSize = sz;
-    indexEtagGz   = gz;
+static bool otaSlotReady() {
+  const esp_partition_t *next = esp_ota_get_next_update_partition(nullptr);
+  return next && next != esp_ota_get_running_partition();
+}
+
+// Monte LittleFS. begin(true) formatait au moindre echec, donc effacait tout : on reessaie d'abord, et un programme a l'essai
+// rend la main a l'ancien au lieu de formater.
+static void mountStorage() {
+  for (uint8_t i = 0; i < 3; i++) {
+    if (LittleFS.begin(false)) return;
+    delay(200);
   }
-  server.sendHeader("ETag", indexEtag);
+  if (otaRunningPending()) esp_ota_mark_app_invalid_rollback_and_reboot();
+  reportError("Fichiers illisibles : memoire reformatee (historique perdu, reglages repris de la copie interne)", ERROR_STORAGE);
+  LittleFS.begin(true);
+}
+
+// Resultat de la derniere mise a jour, garde en NVS : "" (aucune), "essai", "ok" ou "annulee".
+static void otaSetResult(const char *res) {
+  Preferences p;
+  if (p.begin("ota", false)) { p.putString("res", res); p.end(); }
+}
+
+// Au demarrage : le programme lance est-il bien celui qui vient d'etre envoye ?
+static void otaBoot() {
+  otaPending = otaRunningPending();
+  Preferences p;
+  String res, slot, to;
+  if (p.begin("ota", true)) { res = p.getString("res", ""); slot = p.getString("slot", ""); to = p.getString("to", ""); p.end(); }
+  if (res == "essai" && slot != esp_ota_get_running_partition()->label) {
+    otaSetResult("annulee");
+    diagAppendLog("mise a jour annulee : " + to + " n'a pas demarre correctement, retour a " + FW_VERSION);
+  } else if (res == "essai" && !otaPending) {
+    otaSetResult("ok");
+  }
+  if (!otaPending) { LittleFS.remove("/index.html.gz"); LittleFS.remove("/index.html"); } // la page est maintenant dans le programme
+}
+
+// Appele a chaque passage de controlPass() (ioMutex tenu) : valide ou annule le programme a l'essai.
+static void otaService(uint32_t now) {
+  if (!otaPending) return;
+  bool web = (int32_t)(millis() - webAliveMs) < 15000;
+  bool wifi = WiFi.status() == WL_CONNECTED && rt.wifiUpSinceMs != 0 && (int32_t)(now - rt.wifiUpSinceMs) >= (int32_t)OTA_OK_AFTER_MS;
+  if (web && wifi) {
+    if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) return;
+    otaPending = false;
+    otaSetResult("ok");
+    diagAppendLog(String("mise a jour validee : ") + FW_VERSION);
+  } else if (now >= OTA_GIVE_UP_MS) {
+    diagAppendLog(String("mise a jour abandonnee : ") + FW_VERSION + (web ? " sans Wi-Fi stable" : " serveur web bloque") + " depuis 10 min");
+    heatSaveImpl(true);
+    if (rt.cycleId != 0) saveHistory();
+    antCycSave();
+    esp_ota_mark_app_invalid_rollback_and_reboot(); // ne revient pas, sauf si l'ancien programme est inutilisable
+    otaPending = false;
+  }
+}
+
+// GET /api/update : etat affiche par la page.
+static void apiUpdateInfo() {
+  JsonDocument d;
+  Preferences p;
+  if (p.begin("ota", true)) { d["res"] = p.getString("res", ""); d["from"] = p.getString("from", ""); d["to"] = p.getString("to", ""); p.end(); }
+  d["version"] = FW_VERSION;
+  d["build"]   = FW_BUILD;
+  d["pending"] = otaPending;
+  d["ready"]   = otaSlotReady();
+  d["uptimeS"] = millis() / 1000UL;
+  String s;
+  serializeJson(d, s);
+  server.send(200, "application/json", s);
+}
+
+static void otaFail(const String &why) {
+  if (Update.isRunning()) Update.abort();
+  otaStarted = false;
+  if (!otaErr.length()) otaErr = why;
+}
+
+// Cherche FW_MARK dans le flux (le 'B' n'y apparait qu'en tete : une reprise simple suffit) et releve la version qui suit.
+static void otaScanMark(const uint8_t *b, size_t n) {
+  for (size_t i = 0; i < n && !otaMarkDone; i++) {
+    char c = (char)b[i];
+    if (otaMarkPos < FW_MARK_PREFIX) {
+      if (c == FW_MARK[otaMarkPos]) otaMarkPos++;
+      else otaMarkPos = (c == FW_MARK[0]) ? 1 : 0;
+    } else if (c == '|') {
+      otaMarkDone = otaNewVersion.length() > 0;
+      if (!otaMarkDone) otaMarkPos = 0;
+    } else if (((c >= '0' && c <= '9') || c == '.' || c == '-') && otaNewVersion.length() < 20) {
+      otaNewVersion += c;
+    } else { // pas une version : fausse piste
+      otaMarkPos = 0;
+      otaNewVersion = "";
+    }
+  }
+}
+
+// Reception du fichier, morceau par morceau. ioMutex n'est PAS pris : seule la partition programme libre est ecrite.
+static void otaUpload() {
+  HTTPUpload &up = server.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    diagWebTag("/api/update");
+    if (Update.isRunning()) Update.abort();
+    otaErr = ""; otaStarted = false; otaBytes = 0; otaMarkPos = 0; otaMarkDone = false; otaNewVersion = "";
+    if (!postOriginOk()) { otaFail("Refuse : l'envoi ne vient pas de la page du ballon"); return; }
+    // Le mot de passe du point d'acces de secours est celui du code source publie : pas de mise a jour par ce reseau.
+    if (server.client().localIP() == WiFi.softAPIP()) { otaFail("Refuse : passez par le Wi-Fi de la maison, pas par le reseau de secours"); return; }
+    if (!otaSlotReady()) { otaFail("Memoire pas encore preparee : une derniere installation par cable USB est necessaire"); return; }
+    if (otaPending) { otaFail("La mise a jour precedente est encore en verification : reessayez dans une minute"); return; }
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) { otaFail(String("Demarrage impossible : ") + Update.errorString()); return; }
+    otaStarted = true;
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (!otaStarted || up.currentSize == 0) return;
+    // En-tete d'une image ESP32 : octet 0 = 0xE9, octets 12-13 = type de puce (0 = ESP32 ; le C3 du chien de garde = 5).
+    if (otaBytes == 0 && (up.currentSize < 16 || up.buf[0] != 0xE9 || up.buf[12] != 0 || up.buf[13] != 0)) {
+      otaFail("Ce fichier n'est pas un programme pour l'ESP32 principal");
+      return;
+    }
+    otaScanMark(up.buf, up.currentSize);
+    if (Update.write(up.buf, up.currentSize) != up.currentSize) { otaFail(String("Ecriture impossible : ") + Update.errorString()); return; }
+    otaBytes += up.currentSize;
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    otaFail("Envoi interrompu");
+  }
+}
+
+// Fin de l'envoi : controle, bascule sur le nouvel emplacement, sauvegarde des compteurs, redemarrage.
+static void apiUpdateDone() {
+  diagWebTag("/api/update");
+  if (otaStarted && !otaMarkDone) otaFail("Ce fichier n'est pas un programme du ballon (version francaise)");
+  if (!otaStarted) {
+    server.send(400, "text/plain", otaErr.length() ? otaErr : String("Aucun fichier recu"));
+    otaErr = "";
+    return;
+  }
+  otaStarted = false;
+  const char *slot = esp_ota_get_next_update_partition(nullptr)->label;
+  if (!Update.end(true)) { // verifie toute l'image (empreinte SHA-256) avant de basculer
+    server.send(400, "text/plain", String("Fichier abime, rien n'a change : ") + Update.errorString());
+    return;
+  }
+  Preferences p;
+  if (p.begin("ota", false)) {
+    p.putString("from", FW_VERSION); p.putString("to", otaNewVersion); p.putString("slot", slot); p.putString("res", "essai");
+    p.end();
+  }
+  server.send(200, "text/plain", otaNewVersion);
+  delay(300); // laisse partir la reponse
+  // Attente longue : un passage de controle (Ecojoko + Shelly) peut durer. Sans le verrou, on redemarre sans la sauvegarde
+  // des toutes dernieres minutes plutot que de rester sur un programme deja remplace.
+  if (xSemaphoreTake(ioMutex, pdMS_TO_TICKS(60000)) == pdTRUE) {
+    diagAppendLog(String("mise a jour recue : ") + FW_VERSION + " -> " + otaNewVersion);
+    saveAndRestart();
+  }
+  ESP.restart();
+}
+
+// Page d'accueil : contenue dans le programme (page_web.h), donc toujours de la meme version que lui.
+// ETag + "no-cache" : le navigateur revalide a chaque chargement et recoit un 304 SANS corps tant que la page n'a pas change.
+static void serveIndex() {
+  server.sendHeader("ETag", PAGE_ETAG);
   server.sendHeader("Cache-Control", "no-cache");
-  if (server.hasHeader("If-None-Match") && server.header("If-None-Match") == indexEtag) {
-    f.close();
+  if (server.hasHeader("If-None-Match") && server.header("If-None-Match") == PAGE_ETAG) {
     server.send(304, "text/html", "");
     return;
   }
-  // Envoi manuel (et non streamFile) : streamFile() ajoute DEJA « Content-Encoding: gzip » tout seul quand le nom du fichier finit par .gz
-  // (core ESP32 recent) ; l'ajouter aussi ici donnait un en-tete en double, que le navigateur decode deux fois (page noire / chargement infini).
-  // Ici l'en-tete est ecrit une seule fois, quelle que soit la version du core.
-  server.setContentLength(sz);
-  if (gz) server.sendHeader("Content-Encoding", "gzip");
-  server.send(200, "text/html; charset=utf-8", "");
-  server.client().write(f);
-  f.close();
+  server.sendHeader("Content-Encoding", "gzip");
+  server.send_P(200, "text/html; charset=utf-8", (PGM_P)PAGE_GZ, PAGE_GZ_LEN);
 }
 
 void setup() { appSetup(); }
@@ -5756,14 +5946,13 @@ void appSetup() {
     ESP.restart();
   }
 
-  LittleFS.begin(true);
+  mountStorage();
   readConfig();
-  if (!cfgProtected && cfg.lastFwBuild != FW_BUILD) { // nouveau firmware flashe (FW_BUILD change a chaque compilation) : retour au mode principal
-    Serial.printf("[Boot] nouveau firmware (mode precedent=%s) : mode full\n", cfg.mode.c_str());
-    cfg.mode = "full";
+  if (!cfgProtected && (cfgFromNvs || cfg.lastFwBuild != FW_BUILD)) { // nouveau programme : tous les reglages sont gardes, mode compris
+    Serial.printf("[Boot] nouveau firmware ou reglages restaures (mode=%s)\n", cfg.mode.c_str());
     if (cfg.ecoGraceSec == 15) cfg.ecoGraceSec = 60; // ancienne valeur par defaut, trop courte
     cfg.lastFwBuild = FW_BUILD;
-    saveConfig();
+    saveConfig(); // ecrit aussi la copie NVS
   }
   antLoad(); // historique de la prevision (besoin du jour, solaire, temperature)
   antHrLoad(); // prevu / reel par heure
@@ -5777,6 +5966,7 @@ void appSetup() {
 
   applyClockConfig();
   diagBootReport();
+  otaBoot();
   rt.cycleId = cycleForNow();
   if (rt.cycleId != 0) {
     restoreCurrentHistory();
@@ -5810,6 +6000,8 @@ void appSetup() {
   webRoute("/api/import/monthly", HTTP_POST, apiImportMonthly);
   webRoute("/api/import/ant", HTTP_POST, apiImportAnt);
   webRoute("/api/import/heat", HTTP_POST, apiImportHeat);
+  webRoute("/api/update",   HTTP_GET,  apiUpdateInfo);
+  server.on("/api/update",  HTTP_POST, apiUpdateDone, otaUpload); // hors webRoute() : l'envoi dure ~30 s, le pilotage continue pendant ce temps
   webRoute("/ant",          HTTP_GET,  []() { server.send_P(200, "text/html; charset=utf-8", ANT_PAGE); });
   server.onNotFound([]() {  // ex. /favicon.ico : repond 404 comme avant, mais l'URI est tracee
     diagWebTag(server.uri().c_str());
@@ -5865,6 +6057,7 @@ static void controlPass() {
   clearResolvedError();
   serviceAp(now);
   monitorWifiConnection(now);
+  otaService(now);
   ecoBlockedService(now);
   shellyCmdService(millis()); // confirmation / nouvelle tentative du relais
   if (now - rt.lastTick >= CONTROL_PERIOD_MS) {
@@ -5915,6 +6108,7 @@ void appLoop() {
   diagWebIp[0] = '\0';
   uint32_t web0 = millis();
   diagWebStartMs = web0;
+  webAliveMs = web0;
   server.handleClient();
   diagWebStartMs = 0;
   diagWebAfter(millis() - web0);

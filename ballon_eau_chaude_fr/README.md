@@ -50,11 +50,14 @@ arduino-hot-water-tank/
 ├── ballon_eau_chaude_fr/                       French version (main)
 │   ├── README.md                               French README
 │   ├── index/
-│   │   └── index.html                          Web interface source (readable version)
+│   │   ├── index.html                          Web interface source (readable version)
+│   │   └── generer_page.mjs                    Met index.html dans page_web.h
+│   ├── installation_usb/                       Dernière installation par câble, avec recopie des données
 │   ├── esp32-ballon-ecojoko/                   Main firmware (ESP32)
 │   │   ├── esp32-ballon-ecojoko.ino            Arduino program
-│   │   ├── data/                               Files served by the ESP (LittleFS)
-│   │   │   └── index.html.gz                   Compressed (gzip) web interface served in production
+│   │   ├── page_web.h                          Page web compressée, incluse dans le programme (générée)
+│   │   ├── partitions.csv                      Mémoire : 2 emplacements programme + données
+│   │   ├── ota_rollback.c                      Retour automatique à l'ancienne version
 │   │   └── tests/
 │   │       └── index.test.mjs                  Tests for the interface's JS functions
 │   ├── C3/
@@ -101,7 +104,7 @@ Aucune dépendance à Home Assistant ou à un cloud pour le fonctionnement de ba
 
 ## Logiciel
 
-- **Firmware** : Arduino C++ (`.ino`), stockage **LittleFS** pour l'interface web et l'historique
+- **Firmware** : Arduino C++ (`.ino`), stockage **LittleFS** pour les réglages et l'historique ; interface web incluse dans le programme
 - **Interface web** : page unique (`index.html`), servie en gzip, avec onglets Accueil / Historique / Prévision / Réglages / Système
 - **Modes de fonctionnement** : `auto` (quota, historique), `manual`, `monitor`, **`full`** (mode recommandé par défaut : chauffe dès que c'est rentable en HP, et systématiquement pendant les heures creuses)
 - **Prévision** : estimation du besoin et de la production solaire à partir de l'historique appris (sans sonde de température pour l'instant). Quatre états : désactivée, observation, active, et **auto**, qui bascule seule entre observation et active selon un verdict de rentabilité (« Passer en actif ? »)
@@ -117,14 +120,24 @@ Aucune dépendance à Home Assistant ou à un cloud pour le fonctionnement de ba
 > [!WARNING]
 > Lisez d'abord l'avertissement de sécurité en haut de cette page. Faites la partie basse tension (flashage, Wi-Fi, interface web) avec le relais **déconnecté du secteur**, et faites réaliser ou vérifier le câblage 230 V par un électricien qualifié.
 
-1. Flasher `esp32-ballon-ecojoko.ino` (ou `EN_esp32_ballon_ecojoko.ino`) sur l'ESP32 principal, avec le contenu de `data/` en LittleFS.
-   Dans l'IDE Arduino, choisir d'abord **Outils > Partition Scheme > No OTA (2MB APP/2MB SPIFFS)** : le firmware (environ 1,36 Mo) ne tient pas dans le schéma par défaut. Changer de schéma peut effacer les réglages et l'historique : exportez-les avant.
+1. ESP32 neuf : téléverser `esp32-ballon-ecojoko.ino` par câble USB depuis l'IDE Arduino, avec **Outils > Partition Scheme > No OTA (2MB APP/2MB SPIFFS)** (le fichier `partitions.csv` du dossier remplace ce schéma tout seul ; ce choix sert seulement à autoriser la taille du programme). Il n'y a plus de fichiers `data/` à envoyer.
+   ESP32 déjà installé avec une version antérieure à 2026.12.26-1 : voir « Mises à jour » ci-dessous, **ne pas téléverser directement depuis l'IDE** (réglages et historique seraient perdus).
 2. Flasher `watchdog_c3.ino` sur l'ESP32-C3.
 3. Se connecter au point d'accès Wi-Fi émis par l'ESP32 et y renseigner les identifiants du Wi-Fi de la maison.
 4. Dans l'interface web : renseigner les identifiants Ecojoko, l'IP du relais, les tarifs et les horaires HC/HP.
 5. Laisser le mode `full` (mode par défaut conseillé) ; la prévision peut rester en observation tant qu'elle n'est pas jugée concluante, ou être mise en mode `auto`, qui l'active seule quand elle devient rentable.
 
 Pour le détail complet, voir le **Guide de démarrage** (`Guide_de_demarrage_Ballon_eau_chaude.docx` / `.pdf`).
+
+---
+
+## Mises à jour
+
+**Par le Wi-Fi (cas normal)** : page du ballon > Système > « Mise à jour du programme », choisir le fichier `.bin`, « Installer ». Réglages, mots de passe et historique sont conservés. Le nouveau programme est validé après environ une minute de Wi-Fi stable ; sinon l'ancien revient tout seul (10 minutes au plus). Le `.bin` s'obtient dans l'IDE avec **Croquis > Exporter les binaires compilés** (`esp32-ballon-ecojoko.ino.bin`, pas `merged` ni `bootloader`). La mise à jour n'est acceptée que depuis le réseau de la maison, pas depuis le point d'accès de secours ; comme le reste de la page, elle n'a pas de mot de passe.
+
+**Une seule fois, par câble USB** (depuis une version antérieure à 2026.12.26-1) : la mémoire doit être redécoupée. `installation_usb/installer.bat` copie toute la mémoire de l'ESP32 sur le PC, recopie réglages, mots de passe et historique dans le nouveau découpage, contrôle la copie, puis demande confirmation avant d'écrire. Il attend dans `installation_usb/programme/` les fichiers de compilation `bootloader.bin`, `partitions.bin`, `boot_app0.bin` et `ballon.bin`. La sauvegarde créée dans Documents contient les mots de passe en clair : ne pas la partager.
+
+Après une modification de `index/index.html` : `node index/generer_page.mjs`, puis recompiler. Les réglages ont aussi une copie interne (NVS) qui survit à un effacement des fichiers ; seul « Erase All Flash » efface tout.
 
 ---
 

@@ -5,11 +5,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { gunzipSync } from 'node:zlib';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const pagePath = process.env.PAGE || path.join(here, '..', 'index.html');
+const pagePath = process.env.PAGE || path.join(here, '..', '..', 'index', 'index.html');
 const html = readFileSync(pagePath, 'utf8');
 const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
 
@@ -195,4 +196,19 @@ test('freshTick signale les donnees anciennes', () => {
   assert.match(text, /il y a 30 s/);
   assert.equal(cls, 'bad');
   ctx.document.querySelector = prev;
+});
+
+// ---------- mise a jour par le Wi-Fi ----------
+test('upText decrit chaque etat de la mise a jour', () => {
+  assert.match(call("upText({pending:true,version:'2',res:'essai'})"), /verification/);
+  assert.match(call("upText({pending:false,version:'2',from:'1',res:'ok'})"), /reussie/);
+  assert.match(call("upText({pending:false,version:'1',to:'2',res:'annulee'})"), /ancienne version 1/);
+  assert.equal(call("upText({pending:false,version:'1',res:''})"), '');
+});
+test('page_web.h contient bien la derniere version de index.html', () => {
+  const h = readFileSync(path.join(here, '..', 'page_web.h'), 'utf8');
+  const bytes = h.slice(h.indexOf('PROGMEM = {') + 11).match(/\d+/g).map(Number);
+  assert.equal(Number(h.match(/PAGE_GZ_LEN = (\d+)/)[1]), bytes.length);
+  const lf = t => t.replace(/\r\n/g, '\n'); // fins de ligne : Git peut les changer
+  assert.equal(lf(gunzipSync(Buffer.from(bytes)).toString('utf8')), lf(html), 'relancer : node index/generer_page.mjs');
 });
