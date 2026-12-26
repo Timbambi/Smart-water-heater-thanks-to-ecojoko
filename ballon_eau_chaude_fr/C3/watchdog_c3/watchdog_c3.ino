@@ -14,9 +14,9 @@
      ESP32 principal GND  ---- GND du C3
      Broche HB  du principal (Reglages) ---- GPIO4 du C3 (PIN_HB_IN)   battement de coeur
      Broche ERR du principal (Reglages) ---- GPIO3 du C3 (PIN_ERR_IN)  alarme
-     GPIO6 (PIN_BUZZER) ---- buzzer PASSIF, autre borne du buzzer a GND. Le C3 genere lui-meme les tonalites (LEDC).
+     GPIO20 (PIN_BUZZER) ---- buzzer PASSIF, autre borne du buzzer a GND. Le C3 genere lui-meme les tonalites (LEDC).
                      Buzzer piezo : direct. Buzzer magnetique (bobine, > ~10 mA) : transistor NPN + resistance + diode.
-     GPIO10 (PIN_ACK)   ---- bouton on/off, autre borne du bouton a GND
+     GPIO7 (PIN_ACK)   ---- bouton on/off, autre borne du bouton a GND
      Broche TX (Reglages) du principal ---- GPIO1 du C3 (PIN_MUTE_RX)   liaison serie a sens unique : silence de l'alarme
 
    Le C3 sonne dans deux cas :
@@ -47,11 +47,11 @@
 #include <Arduino.h>
 #include <esp_task_wdt.h>
 
-/* ---------- Broches (ESP32-C3 SuperMini : eviter GPIO 2, 8, 9 = demarrage ; 18, 19 = USB ; 20, 21 = serie) ---------- */
+/* ---------- Broches (ESP32-C3 SuperMini : eviter GPIO 2, 8, 9 = demarrage ; 18, 19 = USB ; 21 = TX serie ; 20 = RX serie, libre ici car le port serie passe par l'USB) ---------- */
 constexpr uint8_t PIN_HB_IN  = 4;    // C3 GPIO4  <- HB  du principal
 constexpr uint8_t PIN_ERR_IN = 3;    // C3 GPIO3  <- ERR du principal
-constexpr uint8_t PIN_BUZZER = 6;    // C3 GPIO6  -> buzzer passif (autre borne a GND)
-constexpr uint8_t PIN_ACK    = 10;   // C3 GPIO10 <- bouton on/off (autre borne a GND)
+constexpr uint8_t PIN_BUZZER = 20;   // C3 GPIO20 -> buzzer passif (autre borne a GND)
+constexpr uint8_t PIN_ACK    = 7;    // C3 GPIO7  <- bouton on/off (autre borne a GND)
 constexpr uint8_t PIN_MUTE_RX = 1;   // C3 GPIO1  <- TX du principal (trames de silence, sens unique)
 
 /* ---------- Tonalites du buzzer (Hz), choisies pour les frequences ou ton buzzer sonne le mieux ---------- */
