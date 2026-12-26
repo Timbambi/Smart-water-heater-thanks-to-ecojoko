@@ -50,11 +50,14 @@ arduino-hot-water-tank/
 ├── ballon_eau_chaude_fr/                       French version (main)
 │   ├── README.md                               French README
 │   ├── index/
-│   │   └── index.html                          Web interface source (readable version)
+│   │   ├── index.html                          Web interface source (readable version)
+│   │   └── generer_page.mjs                    Puts index.html into page_web.h
+│   ├── installation_usb/                       Last installation by cable, with copy of the data
 │   ├── esp32-ballon-ecojoko/                   Main firmware (ESP32)
 │   │   ├── esp32-ballon-ecojoko.ino            Arduino program
-│   │   ├── data/                               Files served by the ESP (LittleFS)
-│   │   │   └── index.html.gz                   Compressed (gzip) web interface served in production
+│   │   ├── page_web.h                          Compressed web page, included in the program (generated)
+│   │   ├── partitions.csv                      Memory: 2 program slots + data
+│   │   ├── ota_rollback.c                      Automatic return to the previous version
 │   │   └── tests/
 │   │       └── index.test.mjs                  Tests for the interface's JS functions
 │   ├── C3/
@@ -67,11 +70,14 @@ arduino-hot-water-tank/
 │
 └── hot_water_tank_EN/                          English version
     ├── index/
-    │   └── index.html                          Web interface source (readable version)
+    │   ├── index.html                          Web interface source (readable version)
+    │   └── generate_page.mjs                   Puts index.html into page_web.h
+    ├── usb_install/                            Last installation by cable, with copy of the data
     ├── EN_esp32_ballon_ecojoko/
     │   ├── EN_esp32_ballon_ecojoko.ino
-    │   └── data/
-    │       └── index.html.gz
+    │   ├── page_web.h, partitions.csv, ota_rollback.c
+    │   └── tests/
+    │       └── index.test.mjs
     ├── C3/
     │   └── watchdog_c3/
     │       └── watchdog_c3.ino
@@ -101,10 +107,13 @@ No dependency on Home Assistant or any cloud for basic operation: the ESP32 talk
 
 ## Software
 
-- **Firmware**: Arduino C++ (`.ino`), **LittleFS** storage for the web interface and history
+- **Firmware**: Arduino C++ (`.ino`), **LittleFS** storage for the settings and history; web interface included in the program
 - **Web interface**: single page (`index.html`), served gzipped, with Home / History / Forecast / Settings / System tabs
 - **Operating modes**: `auto` (quota, history), `manual`, `monitor`, **`full`** (recommended default: heats as soon as it is profitable during peak hours, and systematically during off-peak hours)
 - **Forecast**: estimate of demand and solar production from learned history (no temperature sensor for now). Four states: disabled, observation, active, and **auto**, which switches by itself between observation and active according to a profitability verdict (“Switch to active?”)
+- **Automatic relay switch-off**: every switch-on order carries a timer counted by the module (`toggle_after`). If the ESP32 fails, the relay opens by itself: after 15 min when heating on solar, 10 min after the end of the off-peak hours at night. If the module does not support this timer, the error log says so after 3 switch-ons
+- **Stabilised solar heating**: switches on with a 200 W margin, stops after 2 min below the threshold, runs for at least 5 min (thermal protection keeps priority)
+- **Protected files**: each write is checked before it replaces the old file, backup copy of the settings (`/config.bak`), a damaged file is set aside as `.bad` instead of being overwritten
 - **C3 watchdog**: GPIO link (heartbeat / alarm) + serial link to silence the alarm remotely
 
 ---
@@ -114,14 +123,24 @@ No dependency on Home Assistant or any cloud for basic operation: the ESP32 talk
 > [!WARNING]
 > Read the safety warning at the top of this page first. Do the low-voltage part (flashing, Wi-Fi, web interface) with the relay **disconnected from mains**, and have the 230 V wiring done or checked by a qualified electrician.
 
-1. Flash `esp32-ballon-ecojoko.ino` (or `EN_esp32_ballon_ecojoko.ino`) on the main ESP32, with the contents of `data/` in LittleFS.
-   In Arduino IDE, first select **Tools > Partition Scheme > No OTA (2MB APP/2MB SPIFFS)**: the firmware (about 1.36 MB) does not fit the default scheme. Changing the scheme can erase the settings and history, so export them first.
+1. New ESP32: upload `EN_esp32_ballon_ecojoko.ino` (or the French `esp32-ballon-ecojoko.ino`) over USB from the Arduino IDE, with **Tools > Partition Scheme > No OTA (2MB APP/2MB SPIFFS)** (the `partitions.csv` file of the folder replaces this scheme by itself; this choice only serves to allow the size of the program). There are no `data/` files to send any more.
+   ESP32 already installed with a version older than 2026.12.26-1: see “Updates” below, **do not upload directly from the IDE** (settings and history would be lost).
 2. Flash `watchdog_c3.ino` on the ESP32-C3.
 3. Connect to the Wi-Fi access point broadcast by the ESP32 and enter your home Wi-Fi credentials.
 4. In the web interface: enter the Ecojoko credentials, the relay IP, the tariffs and the off-peak/peak schedules.
 5. Keep `full` mode (recommended default); the forecast can stay in observation mode until it is judged reliable, or be set to `auto` mode, which turns it on by itself once it becomes profitable.
 
 For full details, see the **Getting Started Guide** (`Getting_Started_Guide_Hot_Water_Tank.docx` / `.pdf`).
+
+---
+
+## Updates
+
+**Over Wi-Fi (normal case)**: tank page > System > “Program update”, choose the `.bin` file, “Install”. Settings, passwords and history are kept. The new program is validated after about one minute of stable Wi-Fi; otherwise the previous one comes back by itself (10 minutes at most). To get the `.bin`, use **Sketch > Export Compiled Binary** in the IDE (`EN_esp32_ballon_ecojoko.ino.bin`, not `merged` or `bootloader`). The update is only accepted from the home network, not from the rescue access point; like the rest of the page, it has no password. The English program refuses a French `.bin`, and the other way round.
+
+**Only once, over USB** (from a version older than 2026.12.26-1): the memory has to be divided differently. `usb_install/install.bat` copies the whole memory of the ESP32 to the PC, copies the settings, passwords and history into the new layout, checks the copy, then asks for confirmation before writing. It expects the build files `bootloader.bin`, `partitions.bin`, `boot_app0.bin` and `tank.bin` in `usb_install/program/`. The backup created in Documents contains the passwords in plain text: do not share it.
+
+After a change to `index/index.html`: `node index/generate_page.mjs`, then compile again. The settings also have an internal copy (NVS) that survives an erasure of the files; only “Erase All Flash” erases everything.
 
 ---
 

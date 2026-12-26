@@ -70,11 +70,14 @@ arduino-hot-water-tank/
 │
 └── hot_water_tank_EN/                          English version
     ├── index/
-    │   └── index.html                          Web interface source (readable version)
+    │   ├── index.html                          Web interface source (readable version)
+    │   └── generate_page.mjs                   Puts index.html into page_web.h
+    ├── usb_install/                            Last installation by cable, with copy of the data
     ├── EN_esp32_ballon_ecojoko/
     │   ├── EN_esp32_ballon_ecojoko.ino
-    │   └── data/
-    │       └── index.html.gz
+    │   ├── page_web.h, partitions.csv, ota_rollback.c
+    │   └── tests/
+    │       └── index.test.mjs
     ├── C3/
     │   └── watchdog_c3/
     │       └── watchdog_c3.ino
