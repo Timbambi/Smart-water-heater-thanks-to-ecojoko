@@ -6,7 +6,16 @@
 param([string]$Port, [string]$Restaurer, [string]$Image)
 $ErrorActionPreference = 'Stop'
 
-function Stop-Install([string]$Text) { Write-Host "`nARRET : $Text" -ForegroundColor Red; exit 1 }
+# Entre deux commandes, l'ESP32 reste en attente (--after no-reset) : son programme ne peut pas modifier les fichiers pendant la copie.
+$script:held = $false
+function Restart-Esp {
+  if (-not $script:held) { return }
+  $script:held = $false
+  & $esptool --chip esp32 --port $Port --baud 115200 --after hard-reset flash-id | Out-Null
+  if ($LASTEXITCODE) { Write-Host 'Debranchez puis rebranchez l''ESP32 pour le redemarrer.' -ForegroundColor Yellow }
+}
+
+function Stop-Install([string]$Text) { Restart-Esp; Write-Host "`nARRET : $Text" -ForegroundColor Red; exit 1 }
 
 function Find-Tool([string]$Name, [string]$Dir) {
   $root = Join-Path $env:LOCALAPPDATA "Arduino15\packages\esp32\tools\$Dir"
@@ -41,7 +50,7 @@ if (-not $Image) {
     $Port = $ports[0]
     if ($ports.Count -gt 1) { $Port = Read-Host "Plusieurs ports ($($ports -join ', ')). Lequel est l'ESP32 principal" }
   }
-  $serial = '--chip', 'esp32', '--port', $Port, '--baud', '460800'
+  $serial = '--chip', 'esp32', '--port', $Port, '--baud', '115200'
 }
 
 if ($Restaurer) {
@@ -59,9 +68,33 @@ New-Item -ItemType Directory $work | Out-Null
 $dump = Join-Path $work 'memoire.bin'
 if ($Image) { Copy-Item $Image $dump }
 else {
-  Write-Host "1/4 Copie complete de la memoire de l'ESP32 (1 a 2 minutes)..."
-  & $esptool @serial read-flash 0x0 $FlashSize $dump
-  if ($LASTEXITCODE) { Stop-Install "lecture impossible, rien n'a change. Fermez le moniteur serie et l'IDE Arduino, puis recommencez." }
+  # Par morceaux de 256 Ko : un parasite sur l'USB ne fait relire que le morceau, de plus en plus lentement.
+  Write-Host "1/4 Copie complete de la memoire de l'ESP32 (2 a 8 minutes)..."
+  $script:held = $true
+  $bauds = 460800, 230400, 115200, 115200, 115200
+  $b = 0; $chunk = 0x40000; $piece = Join-Path $work 'morceau.bin'
+  $out = [IO.File]::Create($dump)
+  try {
+    for ($pos = 0; $pos -lt $FlashSize; $pos += $chunk) {
+      $ok = $false
+      for ($try = 0; $try -lt 5 -and -not $ok; $try++) {
+        if (Test-Path $piece) { Remove-Item $piece }
+        & $esptool --chip esp32 --port $Port --baud $bauds[$b] --after no-reset read-flash $pos $chunk $piece | Out-Null
+        $ok = $LASTEXITCODE -eq 0 -and (Test-Path $piece) -and (Get-Item $piece).Length -eq $chunk
+        if (-not $ok) {
+          if ($b -lt $bauds.Count - 1) { $b++ }
+          Write-Host "    Lecture coupee, nouvel essai a $($bauds[$b]) bauds..." -ForegroundColor Yellow
+          Start-Sleep -Seconds 1
+        }
+      }
+      if (-not $ok) { break }
+      $bytes = [IO.File]::ReadAllBytes($piece)
+      $out.Write($bytes, 0, $bytes.Length)
+      Write-Host "    $([int](($pos + $chunk) * 100 / $FlashSize)) %"
+    }
+  } finally { $out.Close() }
+  if (Test-Path $piece) { Remove-Item $piece }
+  if (-not $ok) { Stop-Install "lecture impossible, rien n'a change. Essayez un autre cable USB (court) ou une autre prise du PC, sans hub, et fermez l'IDE Arduino." }
 }
 $flash = [IO.File]::ReadAllBytes($dump)
 if ($flash.Length -ne $FlashSize) { Stop-Install "copie incomplete, rien n'a change." }
@@ -109,10 +142,11 @@ if ($old.Offset -eq $NewOffset -and $old.Size -eq $NewSize) {
 
 # 4. Ecriture
 if ($Image) { Write-Host "`nEssai a blanc termine, rien n'a ete ecrit. Resultat : $work" -ForegroundColor Green; exit 0 }
-Write-Host "`nPret a ecrire. Ne debranchez pas le cable pendant l'operation (environ 1 minute)."
+Write-Host "`nPret a ecrire. Ne debranchez pas le cable pendant l'operation (2 a 3 minutes)."
 if ((Read-Host 'Tapez OUI pour continuer') -cne 'OUI') { Stop-Install "annule, rien n'a change." }
 Write-Host '4/4 Ecriture...'
 & $esptool @serial write-flash --flash-mode keep --flash-freq keep --flash-size keep @write
+$script:held = $false
 if ($LASTEXITCODE) {
   Stop-Install "ecriture interrompue. Vos donnees sont dans $work. Remettez l'ancien etat avec :`n  powershell -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Port $Port -Restaurer `"$dump`"`npuis recommencez."
 }
