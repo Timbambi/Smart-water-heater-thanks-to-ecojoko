@@ -55,7 +55,7 @@ if (-not $Image) {
 
 if ($Restaurer) {
   if ((Get-Item $Restaurer).Length -ne $FlashSize) { Stop-Install "ce fichier n'est pas une sauvegarde complete (4 Mo)." }
-  if ((Read-Host "Remettre l'ESP32 ($Port) dans l'etat de cette sauvegarde ? Tapez OUI") -cne 'OUI') { Stop-Install 'annule, rien n''a change.' }
+  if ((Read-Host "Remettre l'ESP32 ($Port) dans l'etat de cette sauvegarde ? Tapez OUI").Trim() -ne 'OUI') { Stop-Install 'annule, rien n''a change.' }
   & $esptool @serial write-flash --flash-mode keep --flash-freq keep --flash-size keep 0x0 $Restaurer
   if ($LASTEXITCODE) { Stop-Install 'ecriture echouee : relancez la meme commande.' }
   Write-Host "`nSauvegarde remise en place." -ForegroundColor Green
@@ -143,7 +143,7 @@ if ($old.Offset -eq $NewOffset -and $old.Size -eq $NewSize) {
 # 4. Ecriture
 if ($Image) { Write-Host "`nEssai a blanc termine, rien n'a ete ecrit. Resultat : $work" -ForegroundColor Green; exit 0 }
 Write-Host "`nPret a ecrire. Ne debranchez pas le cable pendant l'operation (2 a 3 minutes)."
-if ((Read-Host 'Tapez OUI pour continuer') -cne 'OUI') { Stop-Install "annule, rien n'a change." }
+if ((Read-Host 'Tapez OUI pour continuer').Trim() -ne 'OUI') { Stop-Install "annule, rien n'a change." }
 Write-Host '4/4 Ecriture...'
 & $esptool @serial write-flash --flash-mode keep --flash-freq keep --flash-size keep @write
 $script:held = $false
