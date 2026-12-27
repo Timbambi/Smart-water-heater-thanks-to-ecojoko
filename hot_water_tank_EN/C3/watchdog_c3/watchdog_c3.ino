@@ -14,9 +14,9 @@
      Main ESP32 GND  ---- GND of the C3
      HB pin  of the main ESP32 (Settings) ---- GPIO4 of the C3 (PIN_HB_IN)   heartbeat
      ERR pin of the main ESP32 (Settings) ---- GPIO3 of the C3 (PIN_ERR_IN)  alarm
-     GPIO20 (PIN_BUZZER) ---- PASSIVE buzzer, other terminal of the buzzer to GND. The C3 generates the tones itself (LEDC).
+     GPIO6 (PIN_BUZZER) ---- PASSIVE buzzer, other terminal of the buzzer to GND. The C3 generates the tones itself (LEDC).
                      Piezo buzzer: direct. Magnetic buzzer (coil, > ~10 mA): NPN transistor + resistor + diode.
-     GPIO7 (PIN_ACK)   ---- on/off button, other terminal of the button to GND
+     GPIO10 (PIN_ACK)  ---- on/off button, other terminal of the button to GND
      TX pin (Settings) of the main ESP32 ---- GPIO1 of the C3 (PIN_MUTE_RX)   one-way serial link: silences the alarm
 
    The C3 sounds in two cases:
@@ -47,11 +47,11 @@
 #include <Arduino.h>
 #include <esp_task_wdt.h>
 
-/* ---------- Pins (ESP32-C3 SuperMini: avoid GPIO 2, 8, 9 = boot; 18, 19 = USB; 21 = serial TX; 20 = serial RX, free here because the serial port goes through USB) ---------- */
+/* ---------- Pins (ESP32-C3 SuperMini: avoid GPIO 2, 8, 9 = boot; 18, 19 = USB; 20, 21 = serial) ---------- */
 constexpr uint8_t PIN_HB_IN  = 4;    // C3 GPIO4  <- HB  of the main ESP32
 constexpr uint8_t PIN_ERR_IN = 3;    // C3 GPIO3  <- ERR of the main ESP32
-constexpr uint8_t PIN_BUZZER = 20;   // C3 GPIO20 -> passive buzzer (other terminal to GND)
-constexpr uint8_t PIN_ACK    = 7;    // C3 GPIO7  <- on/off button (other terminal to GND)
+constexpr uint8_t PIN_BUZZER = 6;    // C3 GPIO6  -> passive buzzer (other terminal to GND)
+constexpr uint8_t PIN_ACK    = 10;   // C3 GPIO10 <- on/off button (other terminal to GND)
 constexpr uint8_t PIN_MUTE_RX = 1;   // C3 GPIO1  <- TX of the main ESP32 (silence frames, one way)
 
 /* ---------- Buzzer tones (Hz), chosen for the frequencies at which your buzzer sounds best ---------- */
