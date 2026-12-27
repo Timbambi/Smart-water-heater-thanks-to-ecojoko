@@ -38,6 +38,7 @@ arduino-hot-water-tank/
 ├── doc/
 │   ├── capt_1.png                              Screenshot of the web interface (README banner)
 │   ├── box/                                    Photos of the enclosure assembly
+│   │   └── animation_montage/                  Assembly animations: videos and 3D page (FR + EN)
 │   └── web/                                    Screenshots of the web interface
 ├── stl/                                        3D-printable enclosure parts
 │   ├── 1_esp/
@@ -149,6 +150,7 @@ Après une modification de `index/index.html` : `node index/generer_page.mjs`, p
 | Document | Contenu |
 |---|---|
 | `montage_boitier_esp` | Montage physique du boîtier (mono-ESP ou double ESP avec buzzer/bouton) |
+| `doc/box/animation_montage/montage_boitier_*` | Animation du montage : une vidéo par boîtier (mono-ESP ou double ESP) et une page 3D interactive (télécharger le `.html`, puis l'ouvrir dans un navigateur) |
 | `Guide_de_demarrage_Ballon_eau_chaude` | Installation et mise en route (réseau de secours, mise à jour du programme et de la page, vérification finale) |
 | `Manuel_utilisation_Ballon` | Utilisation au quotidien : découvrir le système, l'interface, les réglages, glossaire |
 | `Reference_technique_Ballon` | Fonctionnement interne : séquence de démarrage, Wi-Fi, échanges Ecojoko/Shelly, rôle du chien de garde C3, diagnostic et dépannage |

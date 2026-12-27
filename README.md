@@ -38,6 +38,7 @@ arduino-hot-water-tank/
 ├── doc/
 │   ├── capt_1.png                              Screenshot of the web interface (README banner)
 │   ├── box/                                    Photos of the enclosure assembly
+│   │   └── animation_montage/                  Assembly animations: videos and 3D page (FR + EN)
 │   └── web/                                    Screenshots of the web interface
 ├── stl/                                        3D-printable enclosure parts
 │   ├── 1_esp/
@@ -149,6 +150,7 @@ After a change to `index/index.html`: `node index/generate_page.mjs`, then compi
 | Document | Content |
 |---|---|
 | `ESP_Enclosure_Assembly` | Physical enclosure assembly (single ESP or dual ESP with buzzer/button) |
+| `doc/box/animation_montage/enclosure_assembly_*` | Assembly animation: one video per enclosure (single or dual ESP) and an interactive 3D page (download the `.html`, then open it in a browser) |
 | `Getting_Started_Guide_Hot_Water_Tank` | Installation and setup (fallback network, program and page update, final check) |
 | `Hot_Water_Tank_User_Manual` | Daily use: discovering the system, the interface, settings, glossary |
 | `Hot_Water_Tank_Technical_Reference` | Internals: startup sequence, Wi-Fi, Ecojoko/Shelly exchanges, C3 watchdog role, diagnostics and troubleshooting |
