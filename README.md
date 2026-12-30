@@ -114,6 +114,7 @@ No dependency on Home Assistant or any cloud for basic operation: the ESP32 talk
 - **Forecast**: estimate of demand and solar production from learned history (no temperature sensor for now). Four states: disabled, observation, active, and **auto**, which switches by itself between observation and active according to a profitability verdict (“Switch to active?”)
 - **Automatic relay switch-off**: every switch-on order carries a timer counted by the module (`toggle_after`). If the ESP32 fails, the relay opens by itself: after 15 min when heating on solar, 10 min after the end of the off-peak hours at night. If the module does not support this timer, the error log says so after 3 switch-ons
 - **Stabilised solar heating**: switches on with a 200 W margin, stops after 2 min below the threshold, runs for at least 5 min (thermal protection keeps priority)
+- **Shelly module connection monitoring**: every night, the heating caused by the current is compared with a reference learned over 7 measurements; a rise points to a loose module terminal or a worn relay contact (System page, no cut-off, no buzzer). A separate contactor and its terminals are not monitored: the sensor is inside the module
 - **Protected files**: each write is checked before it replaces the old file, backup copy of the settings (`/config.bak`), a damaged file is set aside as `.bad` instead of being overwritten
 - **C3 watchdog**: GPIO link (heartbeat / alarm) + serial link to silence the alarm remotely
 

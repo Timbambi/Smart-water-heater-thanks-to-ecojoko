@@ -114,6 +114,7 @@ Aucune dépendance à Home Assistant ou à un cloud pour le fonctionnement de ba
 - **Prévision** : estimation du besoin et de la production solaire à partir de l'historique appris (sans sonde de température pour l'instant). Quatre états : désactivée, observation, active, et **auto**, qui bascule seule entre observation et active selon un verdict de rentabilité (« Passer en actif ? »)
 - **Arrêt automatique du relais** : chaque ordre d'allumage porte une minuterie décomptée dans le module (`toggle_after`). Si l'ESP32 tombe en panne, le relais s'ouvre seul : 15 min après en chauffe solaire, 10 min après la fin des heures creuses la nuit. Si le module ne gère pas cette minuterie, le journal d'erreurs le signale après 3 allumages
 - **Chauffe solaire stabilisée** : allumage avec 200 W de marge, arrêt après 2 min sous le seuil, 5 min de marche minimum (la protection thermique reste prioritaire)
+- **Surveillance des connexions du module Shelly** : chaque nuit, l'échauffement dû au courant est comparé à une référence apprise sur 7 mesures ; une hausse signale une borne du module desserrée ou un contact de relais usé (page Système, sans coupure ni buzzer). Un contacteur séparé et ses bornes ne sont pas surveillés : le capteur est dans le module
 - **Fichiers protégés** : écriture vérifiée avant remplacement, copie de secours des réglages (`/config.bak`), fichier abîmé mis de côté en `.bad` au lieu d'être écrasé
 - **Chien de garde C3** : liaison GPIO (battement de cœur / alarme) + liaison série pour la mise en silence à distance de l'alarme
 

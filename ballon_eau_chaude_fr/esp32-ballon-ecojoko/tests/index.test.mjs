@@ -212,3 +212,60 @@ test('page_web.h contient bien la derniere version de index.html', () => {
   const lf = t => t.replace(/\r\n/g, '\n'); // fins de ligne : Git peut les changer
   assert.equal(lf(gunzipSync(Buffer.from(bytes)).toString('utf8')), lf(html), 'relancer : node index/generer_page.mjs');
 });
+
+// ---------- connexions du module Shelly ----------
+// Le vrai code du .ino (wearTrack, wearLevel) est traduit en JavaScript puis rejoue sur des nuits simulees.
+const fw = readFileSync(path.join(here, '..', 'esp32-ballon-ecojoko.ino'), 'utf8').replace(/\r/g, '');
+const wear = (() => {
+  const consts = [...fw.matchAll(/^constexpr \w+\s+(WEAR_[^;]+);/gm)].map(m => 'const ' + m[1] + ';').join('\n');
+  const fn = (name, args) => {
+    const a = fw.indexOf(' ' + name + '(', fw.indexOf('static WearTrack wearTk;')), b = fw.indexOf('{', a);
+    return `function ${name}(${args}) ` + fw.slice(b, fw.indexOf('\n}\n', b) + 2);
+  };
+  const js = (consts + '\n' + fn('wearTrack', 'k, ms, on, tC, w, heaterW, thermoW, out') + fn('wearLevel', 'base10, now10, last10'))
+    .replace(/\((?:float|uint32_t|int16_t|uint16_t)\)/g, '').replace(/\bfloat (\w+) =/g, 'let $1 =').replace(/(\d)f\b/g, '$1');
+  return new Function('INT16_MIN', 'isnan', 'fminf', 'fmaxf', 'lroundf', js + '\nreturn { wearTrack, wearLevel };')(-32768, isNaN, Math.min, Math.max, Math.round);
+})();
+// Nuit type : chauffe loadMin, puis relais ferme sans courant idleMin. rise = part du courant (degC) a 3270 W.
+function night({ rise = 8, loadMin = 100, idleMin = 100, amb = 25, watts = 3270, gapAt = -1, offAt = -1 } = {}) {
+  const k = { lastMs: 0, loadSec: 0, idleSec: 0, hotT: 0, hotW: 0, idleT: 0, hotOk: false }, res = [];
+  let T = amb;
+  for (let s = 0, ms = 1e6; s < (loadMin + idleMin) * 60; s += 5) {
+    const load = s < loadMin * 60, target = amb + 14.5 + (load ? rise * (watts / 3270) ** 2 : 0);
+    T += (target - T) * 5 / 500;
+    ms += s === gapAt * 60 ? 300000 : 5000;
+    const out = {};
+    if (wear.wearTrack(k, ms, s !== offAt * 60, T, load ? watts : 2, 3300, 100, out)) res.push(out);
+  }
+  return res;
+}
+test('une nuit normale donne une seule mesure, juste', () => {
+  const r = night();
+  assert.equal(r.length, 1);
+  assert.ok(Math.abs(r[0].r10 / 10 - 8 * (3000 / 3270) ** 2) < 0.4, String(r[0].r10));
+});
+test('air ambiant et la puissance ne changent presque pas la mesure', () => {
+  const ref = night()[0].r10;
+  assert.ok(Math.abs(night({ amb: 5 })[0].r10 - ref) <= 1);
+  assert.ok(Math.abs(night({ watts: 2900 })[0].r10 - ref) <= 3);
+});
+test('nuit inexploitable : aucune mesure', () => {
+  assert.equal(night({ loadMin: 20 }).length, 0);
+  assert.equal(night({ idleMin: 20 }).length, 0);
+  assert.equal(night({ offAt: 110 }).length, 0);
+  assert.equal(night({ gapAt: 110 }).length, 0);
+});
+test('niveaux : apprentissage, normal, a surveiller, anormal', () => {
+  assert.equal(wear.wearLevel(-32768, 70, 70), 0);
+  assert.equal(wear.wearLevel(70, 85, 90), 1);
+  assert.equal(wear.wearLevel(70, 112, 112), 2);
+  assert.equal(wear.wearLevel(70, 155, 155), 3);
+  assert.equal(wear.wearLevel(70, 75, 230), 3); // saut brutal en une nuit
+  assert.equal(wear.wearLevel(70, 75, 120), 1); // une seule nuit bizarre
+});
+test('wearHtml affiche chaque niveau', () => {
+  assert.match(call('wearHtml({lvl:0,n:0,need:7,pts:[]})'), /Apprentissage : 0 nuit sur 7/);
+  const pts = '[[1798600000,72,482,394,3270]]';
+  assert.match(call(`wearHtml({lvl:1,n:8,need:7,base:70,now:72,pts:${pts}})`), /Normal/);
+  assert.match(call(`wearHtml({lvl:3,n:8,need:7,base:70,now:160,pts:${pts}})`), /disjoncteur/);
+});

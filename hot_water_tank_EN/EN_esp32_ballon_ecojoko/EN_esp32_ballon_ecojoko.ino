@@ -23,7 +23,7 @@
 
 // Program version: increment by hand on every change (format YYYY.MM.DD-n, comparable as text).
 // FW_BUILD changes by itself on every compilation: if the time shown in System has not moved, the flash did not go through.
-#define FW_VERSION_TXT "2026.12.26-1"
+#define FW_VERSION_TXT "2026.12.30-1"
 static const char FW_VERSION[] = FW_VERSION_TXT;
 // Signature looked for in any file received over Wi-Fi: a .bin without it is not a tank program (the French version has its own).
 static const char FW_MARK[] = "TANK-ECOJOKO-FW:" FW_VERSION_TXT "|";
@@ -142,6 +142,16 @@ constexpr uint16_t STEMP_N        = 576;
 constexpr uint32_t STEMP_STEP_SEC = 300;
 constexpr uint8_t  HR_HC = 0, HR_SOLAR = 1, HR_FORCE = 2; // reasons: off-peak hours / profitable sun / plan catch-up
 
+// Shelly module connections (loose terminal, worn relay contact): heating measured every night, compared with the first nights. See wearTrack().
+constexpr float    WEAR_LOAD_SEC  = 2700.0f; // minimum continuous heating: the temperature is then on its plateau
+constexpr float    WEAR_IDLE_SEC  = 2400.0f; // then relay closed WITHOUT current: reference (coil + ambient air)
+constexpr float    WEAR_AVG_SEC   = 300.0f;  // smoothing of the readings
+constexpr float    WEAR_GAP_SEC   = 120.0f;  // longest gap between readings, otherwise the night is ignored
+constexpr float    WEAR_REF_W     = 3000.0f; // heating scaled to this power (it varies with the square of the current)
+constexpr uint8_t  WEAR_N         = 60;      // measurements kept in /wear.json (one per night)
+constexpr uint8_t  WEAR_BASE_N    = 7;       // measurements that make up the reference
+constexpr int16_t  WEAR_WATCH10   = 40, WEAR_BAD10 = 80, WEAR_JUMP10 = 150; // rise in degC x10: watch / abnormal / abnormal from the first measurement
+
 enum ErrorSource : uint8_t { ERROR_NONE, ERROR_SHELLY, ERROR_ECOJOKO, ERROR_STORAGE, ERROR_THERMAL };
 constexpr uint8_t ERROR_SOURCES = 5;
 
@@ -153,6 +163,10 @@ struct SolarGate { bool on = false; uint32_t onMs = 0, badMs = 0; }; // see sola
 /* Types used in function signatures: declared HERE, before any function, because Arduino automatically
    generates prototypes at the top of the file, before the type definitions further down. */
 enum WdCause : uint8_t { WD_OK, WD_CRASH_LOOP, WD_RELAY, WD_MEMORY, WD_SHELLY, WD_COMMAND, WD_CLOCK, WD_OVERHEAT };
+
+// Shelly module connections: one measurement, and the tracking of the current night. See wearTrack().
+struct WearPt { uint32_t t = 0; int16_t r10 = 0, hot10 = 0, idle10 = 0; uint16_t w = 0; };
+struct WearTrack { uint32_t lastMs = 0; float loadSec = 0, idleSec = 0, hotT = 0, hotW = 0, idleT = 0; bool hotOk = false; };
 
 // One record per cycle (day) for the forecast: see section 6a.
 struct AntRec {
@@ -554,6 +568,92 @@ static void stempFeed(float tC, float w) {
     if (stMax10 == INT16_MIN || v > stMax10) stMax10 = v;
   }
   if (!isnan(w) && w >= 0.0f) { stWSum += (uint32_t)w; stWN++; }
+}
+
+/* ---- Shelly module connections ----
+   The internal temperature depends on the ambient air, the relay coil and the current through the contact, terminals and tracks.
+   When the thermostat cuts, the relay stays closed without current: loaded temperature - no-current temperature keeps only the part due
+   to the current, the one that grows if a module terminal works loose or if the relay contact wears.
+   DOES NOT SEE a separate contactor or its terminals: the sensor is in the module's chip. Information only: no cut-off, no buzzer. */
+static WearPt    wearPts[WEAR_N];             // the oldest is at index 0
+static uint8_t   wearN = 0;
+static int16_t   wearBase10 = INT16_MIN;      // reference (INT16_MIN = still learning)
+static uint8_t   wearLvl = 0;                 // 0 = learning, 1 = normal, 2 = watch, 3 = abnormal
+static bool      wearDirty = false;
+static WearTrack wearTk;
+
+// One Shelly reading. true = a complete measurement has just been written to out (except the time).
+static bool wearTrack(WearTrack &k, uint32_t ms, bool on, float tC, float w, float heaterW, float thermoW, WearPt &out) {
+  if (isnan(tC) || isnan(w)) return false;
+  float dt = (float)(uint32_t)(ms - k.lastMs) / 1000.0f;
+  k.lastMs = ms;
+  if (!on || dt > WEAR_GAP_SEC) { k.loadSec = 0; k.idleSec = 0; k.hotOk = false; dt = 0; }
+  if (!on) return false;
+  float a = fminf(1.0f, dt / WEAR_AVG_SEC);
+  if (w >= fmaxf(500.0f, heaterW * 0.5f)) {
+    if (k.loadSec <= 0) { k.hotT = tC; k.hotW = w; }
+    k.hotT += (tC - k.hotT) * a;
+    k.hotW += (w - k.hotW) * a;
+    k.loadSec += dt; k.idleSec = 0; k.hotOk = false;
+    return false;
+  }
+  if (w >= thermoW) return false; // transient power
+  if (k.loadSec > 0) { k.hotOk = k.loadSec >= WEAR_LOAD_SEC; k.loadSec = 0; k.idleSec = 0; }
+  if (!k.hotOk) return false;
+  if (k.idleSec <= 0) k.idleT = tC;
+  k.idleT += (tC - k.idleT) * a;
+  k.idleSec += dt;
+  if (k.idleSec < WEAR_IDLE_SEC) return false;
+  k.hotOk = false;
+  float q = WEAR_REF_W / k.hotW;
+  out.r10    = (int16_t)lroundf((k.hotT - k.idleT) * q * q * 10.0f);
+  out.hot10  = (int16_t)lroundf(k.hotT * 10.0f);
+  out.idle10 = (int16_t)lroundf(k.idleT * 10.0f);
+  out.w      = (uint16_t)lroundf(k.hotW);
+  return true;
+}
+
+// Median of the n measurements starting at index from (n <= WEAR_BASE_N): one odd night does not count.
+static int16_t wearMedian(uint8_t from, uint8_t n) {
+  int16_t v[WEAR_BASE_N];
+  if (n == 0) return 0;
+  for (uint8_t i = 0; i < n; ++i) v[i] = wearPts[from + i].r10;
+  std::sort(v, v + n);
+  return v[n / 2];
+}
+
+static int16_t wearNow10() { uint8_t n = wearN < 3 ? wearN : 3; return wearMedian(wearN - n, n); }
+
+static uint8_t wearLevel(int16_t base10, int16_t now10, int16_t last10) {
+  if (base10 == INT16_MIN) return 0;
+  if (now10 - base10 >= WEAR_BAD10 && now10 >= 2 * base10) return 3;
+  if (last10 - base10 >= WEAR_JUMP10 && last10 >= 3 * base10) return 3;
+  if (now10 - base10 >= WEAR_WATCH10 && 2 * now10 >= 3 * base10) return 2;
+  return 1;
+}
+
+static void wearEval() { wearLvl = wearN ? wearLevel(wearBase10, wearNow10(), wearPts[wearN - 1].r10) : 0; }
+
+static void diagAppendLog(const String &line); // defined further down (section 7b)
+static String diagFormatEpoch(uint32_t epoch);
+
+static void wearFeed(bool on, float tC, float w) {
+  time_t ne = time(nullptr);
+  WearPt p;
+  if (!wearTrack(wearTk, millis(), on, tC, w, cfg.heaterW, cfg.thermostatW, p) || ne < 946684800) return;
+  p.t = (uint32_t)ne;
+  if (wearN >= WEAR_N) { memmove(&wearPts[0], &wearPts[1], (size_t)(WEAR_N - 1) * sizeof(WearPt)); wearN = WEAR_N - 1; }
+  wearPts[wearN++] = p;
+  if (wearBase10 == INT16_MIN && wearN >= WEAR_BASE_N) wearBase10 = wearMedian(0, WEAR_BASE_N);
+  uint8_t old = wearLvl;
+  wearEval();
+  wearDirty = true; // written by wearSave() at the end of the pass
+  Serial.printf("[Connections] %.1f / %.1f degC, %u W -> %.1f degC, level %u\n", p.hot10 / 10.0f, p.idle10 / 10.0f, (unsigned)p.w, p.r10 / 10.0f, (unsigned)wearLvl);
+  if (wearLvl >= 2 && wearLvl > old) {
+    String m = String("Shelly connections: heating ") + String(p.r10 / 10.0f, 1) + " degC (ref. " + String(wearBase10 / 10.0f, 1) + ")";
+    pushErrorLog(m, ERROR_THERMAL);
+    diagAppendLog(m + " time=" + diagFormatEpoch(p.t));
+  }
 }
 
 struct AntState {
@@ -1422,6 +1522,7 @@ static bool readShelly(const char *origin) {
   rt.shellyTimerEnd = (uint32_t)(d["timer_started_at"] | 0.0) + (uint32_t)(d["timer_duration"] | 0.0);
   if (ot) { time_t nowT = time(nullptr); if (nowT >= 946684800) rt.shellyOtEpoch = (uint32_t)nowT; }
   stempFeed(rt.shellyT, rt.shellyW);
+  wearFeed(rt.shellyOn, rt.shellyT, rt.shellyW);
   Serial.printf("[Shelly] read origin=%s STEP=STATE_DECODED output=%s apower=%.1fW tC=%.1f\n",
                 origin, rt.shellyOn ? "ON" : "OFF", rt.shellyW, isnan(rt.shellyT) ? -99.0f : rt.shellyT);
   recordShellyPollResult(origin, true);
@@ -2997,6 +3098,34 @@ static void antAutoCrit(AutoCrit &c) {
   c.data = n >= AUTO_MIN_DAYS ? 1 : -1;
 }
 
+// Module connection measurements: /wear.json, one write per night.
+static bool wearSave() {
+  JsonDocument d;
+  if (wearBase10 != INT16_MIN) d["b"] = wearBase10;
+  JsonArray a = d["p"].to<JsonArray>();
+  for (uint8_t i = 0; i < wearN; ++i) {
+    JsonArray r = a.add<JsonArray>();
+    r.add(wearPts[i].t); r.add(wearPts[i].r10); r.add(wearPts[i].hot10); r.add(wearPts[i].idle10); r.add(wearPts[i].w);
+  }
+  wearDirty = false;
+  if (writeJsonAtomic("/wear.json", d)) return true;
+  reportError("Failed to write /wear.json", ERROR_STORAGE);
+  return false;
+}
+
+static void wearLoad() {
+  JsonDocument d;
+  if (readJsonFile("/wear.json", d) != JSON_OK || !d["p"].is<JsonArray>()) return;
+  wearBase10 = d["b"].is<int>() ? (int16_t)d["b"].as<int>() : INT16_MIN;
+  wearN = 0;
+  for (JsonArray r : d["p"].as<JsonArray>()) {
+    if (wearN >= WEAR_N) break;
+    WearPt &p = wearPts[wearN++];
+    p.t = r[0] | 0UL; p.r10 = (int16_t)(r[1] | 0); p.hot10 = (int16_t)(r[2] | 0); p.idle10 = (int16_t)(r[3] | 0); p.w = (uint16_t)(r[4] | 0);
+  }
+  wearEval();
+}
+
 static void autoSave() {
   JsonDocument d;
   d["on"] = autoSt.on ? 1 : 0; d["up"] = autoSt.up; d["dn"] = autoSt.dn; d["cd"] = autoSt.cd;
@@ -3616,6 +3745,30 @@ void apiStemp() {
   server.send(200, "application/json", out);
 }
 
+// GET /api/wear : {lvl, n, need, base, now, pts:[[time, heating, loaded, no current, W], ...]} (degC x10).
+void apiWear() {
+  JsonDocument d;
+  d["lvl"] = wearLvl; d["n"] = wearN; d["need"] = WEAR_BASE_N;
+  if (wearBase10 != INT16_MIN) d["base"] = wearBase10;
+  if (wearN) d["now"] = wearNow10();
+  JsonArray a = d["pts"].to<JsonArray>();
+  for (uint8_t i = 0; i < wearN; ++i) {
+    JsonArray r = a.add<JsonArray>();
+    r.add(wearPts[i].t); r.add(wearPts[i].r10); r.add(wearPts[i].hot10); r.add(wearPts[i].idle10); r.add(wearPts[i].w);
+  }
+  String s;
+  serializeJson(d, s);
+  server.send(200, "application/json", s);
+}
+
+// POST /api/wear/reset : new reference, after tightening or replacing the module.
+void apiWearReset() {
+  wearN = 0; wearBase10 = INT16_MIN; wearLvl = 0; wearTk = WearTrack();
+  bool ok = wearSave();
+  if (ok) diagAppendLog("Shelly connections: new reference requested");
+  server.send(ok ? 200 : 500, "text/plain", ok ? "OK" : "Cannot write");
+}
+
 // Manual checkpoint ("Save now" button): writes the heating log WITH the heating in progress,
 // and the cycle counters. To be used just before flashing an update.
 void apiCheckpoint() {
@@ -4016,6 +4169,7 @@ static String statusJson() {
   if (rt.shellyConnected && !isnan(rt.shellyT)) d["shellyT"] = roundf(rt.shellyT * 10.0f) / 10.0f;
   else d["shellyT"] = nullptr;
   d["thermHold"] = rt.thermHold;
+  d["wearLvl"] = wearLvl;
   if (rt.thermHold) {
     uint32_t el = (uint32_t)(millis() - rt.thermHoldStartMs), tot = (uint32_t)cfg.shellyHoldMin * 60000UL;
     d["thermHoldMinLeft"] = el >= tot ? 0 : (int)((tot - el + 59999UL) / 60000UL);
@@ -5958,6 +6112,7 @@ void appSetup() {
   antShadeLoad(); // shading statistic
   autoLoad(); // auto mode state (active / observation, counters, last 8 switches)
   heatLoad(); // heating log
+  wearLoad(); // Shelly module connections
   wdInit(); // HB/ERR pins driven as early as possible (low level)
   sosBoot(); // alarm left "in progress" in the SOS log = interrupted by this restart
   restoreEcoGatewayCache();
@@ -5993,6 +6148,8 @@ void appSetup() {
   webRoute("/api/ant/raw",  HTTP_GET,  apiAntRaw);
   webRoute("/api/heat",     HTTP_GET,  apiHeat);
   webRoute("/api/stemp",    HTTP_GET,  apiStemp);
+  webRoute("/api/wear",     HTTP_GET,  apiWear);
+  webRoute("/api/wear/reset", HTTP_POST, apiWearReset);
   webRoute("/api/checkpoint", HTTP_POST, apiCheckpoint);
   webRoute("/api/monthly/raw", HTTP_GET, apiMonthlyRaw);
   webRoute("/api/import/history", HTTP_POST, apiImportHistory);
@@ -6070,6 +6227,7 @@ static void controlPass() {
     if (rawDt == dt) rt.lastTick += dt * 1000UL; else rt.lastTick = now;
     sample();
     tick(dt);
+    if (wearDirty) wearSave();
     monitorService(millis());
     // Weather: only if this pass has not already been long (margin with the stall detector).
     if ((uint32_t)(millis() - now) < 20000UL) antService(millis());
