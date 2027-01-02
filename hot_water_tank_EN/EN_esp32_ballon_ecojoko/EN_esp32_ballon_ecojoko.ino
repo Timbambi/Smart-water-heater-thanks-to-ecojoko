@@ -23,7 +23,7 @@
 
 // Program version: increment by hand on every change (format YYYY.MM.DD-n, comparable as text).
 // FW_BUILD changes by itself on every compilation: if the time shown in System has not moved, the flash did not go through.
-#define FW_VERSION_TXT "2026.12.30-1"
+#define FW_VERSION_TXT "2027.01.02-1"
 static const char FW_VERSION[] = FW_VERSION_TXT;
 // Signature looked for in any file received over Wi-Fi: a .bin without it is not a tank program (the French version has its own).
 static const char FW_MARK[] = "TANK-ECOJOKO-FW:" FW_VERSION_TXT "|";

@@ -200,8 +200,8 @@ test('freshTick signale les donnees anciennes', () => {
 
 // ---------- mise a jour par le Wi-Fi ----------
 test('upText decrit chaque etat de la mise a jour', () => {
-  assert.match(call("upText({pending:true,version:'2',res:'essai'})"), /verification/);
-  assert.match(call("upText({pending:false,version:'2',from:'1',res:'ok'})"), /reussie/);
+  assert.match(call("upText({pending:true,version:'2',res:'essai'})"), /vérification/);
+  assert.match(call("upText({pending:false,version:'2',from:'1',res:'ok'})"), /réussie/);
   assert.match(call("upText({pending:false,version:'1',to:'2',res:'annulee'})"), /ancienne version 1/);
   assert.equal(call("upText({pending:false,version:'1',res:''})"), '');
 });
