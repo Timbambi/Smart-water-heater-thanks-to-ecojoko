@@ -39,7 +39,7 @@ arduino-hot-water-tank/
 │   ├── capt_1.png                              Screenshot of the web interface (README banner)
 │   ├── box/                                    Photos of the enclosure assembly
 │   │   └── animation_montage/                  Assembly animations: videos and 3D page (FR + EN)
-│   └── web/                                    Screenshots of the web interface
+│   └── web/                                    Screenshots of the web interface, old interface in ancien_index/
 ├── stl/                                        3D-printable enclosure parts
 │   ├── 1_esp/
 │   │   ├── 1_esp.STL                           Single-ESP enclosure (body)
