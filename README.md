@@ -52,7 +52,8 @@ arduino-hot-water-tank/
 │   ├── README.md                               French README
 │   ├── index/
 │   │   ├── index.html                          Web interface source (readable version)
-│   │   └── generer_page.mjs                    Puts index.html into page_web.h
+│   │   ├── generer_page.mjs                    Puts index.html into page_web.h
+│   │   └── ancien_2026.12.30-1/                Previous web page
 │   ├── installation_usb/                       Last installation by cable, with copy of the data
 │   ├── esp32-ballon-ecojoko/                   Main firmware (ESP32)
 │   │   ├── esp32-ballon-ecojoko.ino            Arduino program
@@ -72,7 +73,8 @@ arduino-hot-water-tank/
 └── hot_water_tank_EN/                          English version
     ├── index/
     │   ├── index.html                          Web interface source (readable version)
-    │   └── generate_page.mjs                   Puts index.html into page_web.h
+    │   ├── generate_page.mjs                   Puts index.html into page_web.h
+    │   └── old_2026.12.30-1/                   Previous web page
     ├── usb_install/                            Last installation by cable, with copy of the data
     ├── EN_esp32_ballon_ecojoko/
     │   ├── EN_esp32_ballon_ecojoko.ino
@@ -111,7 +113,7 @@ No dependency on Home Assistant or any cloud for basic operation: the ESP32 talk
 - **Firmware**: Arduino C++ (`.ino`), **LittleFS** storage for the settings and history; web interface included in the program
 - **Web interface**: single page (`index.html`), served gzipped, with Home / History / Forecast / Settings / System tabs
 - **Operating modes**: `auto` (quota, history), `manual`, `monitor`, **`full`** (recommended default: heats as soon as it is profitable during peak hours, and systematically during off-peak hours)
-- **Forecast**: estimate of demand and solar production from learned history (no temperature sensor for now). Four states: disabled, observation, active, and **auto**, which switches by itself between observation and active according to a profitability verdict (“Switch to active?”)
+- **Forecast**: estimate of demand and solar production from learned history (no temperature sensor for now). Four states: disabled, observation, active, and **auto**, which switches by itself between observation and active according to a profitability verdict (“Can the plan run by itself?”)
 - **Automatic relay switch-off**: every switch-on order carries a timer counted by the module (`toggle_after`). If the ESP32 fails, the relay opens by itself: after 15 min when heating on solar, 10 min after the end of the off-peak hours at night. If the module does not support this timer, the error log says so after 3 switch-ons
 - **Stabilised solar heating**: switches on with a 200 W margin, stops after 2 min below the threshold, runs for at least 5 min (thermal protection keeps priority)
 - **Shelly module connection monitoring**: every night, the heating caused by the current is compared with a reference learned over 7 measurements; a rise points to a loose module terminal or a worn relay contact (System page, no cut-off, no buzzer). A separate contactor and its terminals are not monitored: the sensor is inside the module
@@ -165,7 +167,7 @@ After a change to `index/index.html`: `node index/generate_page.mjs`, then compi
 - Network resilience (Ecojoko/Shelly recovery after outage), automatic reboot if Ecojoko keeps failing
 - Detailed history + monthly/yearly summary, export/import (CSV/JSON)
 - "Forecast vs actual" tracking for solar and demand (shadow mode)
-- "Switch to active?" verdict (forecast profitability) and Auto mode that switches by itself between observation and active, with a log of the switches
+- "Can the plan run by itself?" verdict (forecast profitability) and Auto mode that switches by itself between observation and active, with a log of the switches
 - Fully reworked web interface (dark theme, mobile/PC responsive)
 - C3 watchdog operational (alarm, programmable quiet period, remote silencing)
 

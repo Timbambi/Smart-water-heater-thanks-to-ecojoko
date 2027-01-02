@@ -52,7 +52,8 @@ arduino-hot-water-tank/
 │   ├── README.md                               French README
 │   ├── index/
 │   │   ├── index.html                          Web interface source (readable version)
-│   │   └── generer_page.mjs                    Met index.html dans page_web.h
+│   │   ├── generer_page.mjs                    Met index.html dans page_web.h
+│   │   └── ancien_2026.12.30-1/                Page web précédente
 │   ├── installation_usb/                       Dernière installation par câble, avec recopie des données
 │   ├── esp32-ballon-ecojoko/                   Main firmware (ESP32)
 │   │   ├── esp32-ballon-ecojoko.ino            Arduino program
@@ -72,7 +73,8 @@ arduino-hot-water-tank/
 └── hot_water_tank_EN/                          English version
     ├── index/
     │   ├── index.html                          Web interface source (readable version)
-    │   └── generate_page.mjs                   Puts index.html into page_web.h
+    │   ├── generate_page.mjs                   Puts index.html into page_web.h
+    │   └── old_2026.12.30-1/                   Previous web page
     ├── usb_install/                            Last installation by cable, with copy of the data
     ├── EN_esp32_ballon_ecojoko/
     │   ├── EN_esp32_ballon_ecojoko.ino
@@ -111,7 +113,7 @@ Aucune dépendance à Home Assistant ou à un cloud pour le fonctionnement de ba
 - **Firmware** : Arduino C++ (`.ino`), stockage **LittleFS** pour les réglages et l'historique ; interface web incluse dans le programme
 - **Interface web** : page unique (`index.html`), servie en gzip, avec onglets Accueil / Historique / Prévision / Réglages / Système
 - **Modes de fonctionnement** : `auto` (quota, historique), `manual`, `monitor`, **`full`** (mode recommandé par défaut : chauffe dès que c'est rentable en HP, et systématiquement pendant les heures creuses)
-- **Prévision** : estimation du besoin et de la production solaire à partir de l'historique appris (sans sonde de température pour l'instant). Quatre états : désactivée, observation, active, et **auto**, qui bascule seule entre observation et active selon un verdict de rentabilité (« Passer en actif ? »)
+- **Prévision** : estimation du besoin et de la production solaire à partir de l'historique appris (sans sonde de température pour l'instant). Quatre états : désactivée, observation, active, et **auto**, qui bascule seule entre observation et active selon un verdict de rentabilité (« Le plan peut-il piloter seul ? »)
 - **Arrêt automatique du relais** : chaque ordre d'allumage porte une minuterie décomptée dans le module (`toggle_after`). Si l'ESP32 tombe en panne, le relais s'ouvre seul : 15 min après en chauffe solaire, 10 min après la fin des heures creuses la nuit. Si le module ne gère pas cette minuterie, le journal d'erreurs le signale après 3 allumages
 - **Chauffe solaire stabilisée** : allumage avec 200 W de marge, arrêt après 2 min sous le seuil, 5 min de marche minimum (la protection thermique reste prioritaire)
 - **Surveillance des connexions du module Shelly** : chaque nuit, l'échauffement dû au courant est comparé à une référence apprise sur 7 mesures ; une hausse signale une borne du module desserrée ou un contact de relais usé (page Système, sans coupure ni buzzer). Un contacteur séparé et ses bornes ne sont pas surveillés : le capteur est dans le module
@@ -165,7 +167,7 @@ Après une modification de `index/index.html` : `node index/generer_page.mjs`, p
 - Résilience réseau (reprise Ecojoko/Shelly après coupure), redémarrage auto si Ecojoko reste en échec
 - Historique détaillé + récap mensuel/annuel, export/import (CSV/JSON)
 - Suivi « prévu vs réel » du solaire et du besoin (mode shadow)
-- Verdict « Passer en actif ? » (rentabilité de la prévision) et mode Auto qui bascule seul entre observation et actif, avec journal des bascules
+- Verdict « Le plan peut-il piloter seul ? » (rentabilité de la prévision) et mode Auto qui bascule seul entre observation et actif, avec journal des bascules
 - Interface web entièrement remaniée (thème sombre, responsive mobile/PC)
 - Chien de garde C3 opérationnel (alarme, plage de silence programmable, mise en silence à distance)
 
