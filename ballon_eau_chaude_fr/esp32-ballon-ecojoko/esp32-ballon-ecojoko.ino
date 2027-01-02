@@ -23,7 +23,7 @@
 
 // Version du programme : a incrementer a la main a chaque modification (format AAAA.MM.JJ-n, comparable en texte).
 // FW_BUILD change tout seul a chaque compilation : si l'heure affichee dans Systeme n'a pas bouge, le flash n'est pas passe.
-#define FW_VERSION_TXT "2027.01.02-2"
+#define FW_VERSION_TXT "2027.01.02-3"
 static const char FW_VERSION[] = FW_VERSION_TXT;
 // Signature cherchee dans tout fichier recu par le Wi-Fi : un .bin qui ne la contient pas n'est pas un programme du ballon.
 static const char FW_MARK[] = "BALLON-ECOJOKO-FW:" FW_VERSION_TXT "|";
